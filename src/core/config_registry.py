@@ -838,7 +838,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     },
     "HITHINK_FINANCE_API_KEY": {
         "title": "HiThink Finance API Key",
-        "description": "Optional key for HiThink (fuyao) A-share/ETF daily K-lines, realtime snapshots, A-share valuations, and display names. Daily priority defaults to 100 (adjustable via HITHINK_PRIORITY); realtime order uses REALTIME_SOURCE_PRIORITY. Indices, HK, and US routes stay unchanged. Existing A-share bars from another source are not overwritten.",
+        "description": "Optional key for HiThink (fuyao) A-share/ETF daily K-lines, realtime snapshots, A-share valuations, and display names. Daily priority defaults to 100 (adjustable via HITHINK_PRIORITY); realtime order uses REALTIME_SOURCE_PRIORITY. Indices, HK, and US routes stay unchanged. Existing bars from another source are not overwritten.",
         "category": "data_source",
         "data_type": "string",
         "ui_control": "password",

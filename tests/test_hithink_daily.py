@@ -880,6 +880,44 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
         self.assertEqual(len(boards), 2)
         self.assertEqual(boards[0], {"name": "电力", "code": "881145.TI", "type": "industry"})
 
+    def test_get_belong_board_prioritizes_industry_before_concepts(self):
+        fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        payload = {
+            "code": 0,
+            "data": {
+                "item": [{
+                    "thscode": "000883.SZ",
+                    "index_list": [
+                        {"thscode": "885338.TI", "name": "融资融券", "type": "cn_concept"},
+                        {"thscode": "881145.TI", "name": "电力", "type": "industry"},
+                        {"thscode": "885430.TI", "name": "天然气", "type": "cn_concept"},
+                    ],
+                }],
+            },
+        }
+        with patch("data_provider.hithink_fetcher.requests.get", return_value=_Response(payload)):
+            boards = fetcher.get_belong_board("000883")
+
+        self.assertEqual([b["name"] for b in boards], ["电力", "融资融券", "天然气"])
+
+    def test_get_main_indices_rejects_missing_or_zero_last_price(self):
+        fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        payload = {
+            "code": 0,
+            "data": {
+                "item": [
+                    {
+                        "thscode": sym,
+                        "last_price": None if sym == "000001.SH" else 3000.0,
+                        "prev_price": 2990.0,
+                    }
+                    for sym in ("000001.SH", "399001.SZ", "399006.SZ", "000688.SH", "000016.SH", "000300.SH")
+                ],
+            },
+        }
+        with patch("data_provider.hithink_fetcher.requests.get", return_value=_Response(payload)):
+            self.assertIsNone(fetcher.get_main_indices(region="cn"))
+
     def test_hot_stocks_and_limit_up_pool(self):
         fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
         calls = []
@@ -915,10 +953,30 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
         self.assertEqual(hot[0]["code"], "603822")
         self.assertEqual(hot[0]["source"], "同花顺热榜")
         self.assertEqual(pool[0]["code"], "603986")
+        self.assertEqual(pool[0]["first_limit_time"], "093400")
         self.assertEqual(pool[0]["consecutive_boards"], 2)
         self.assertEqual(pool[0]["break_count"], 1)
         self.assertEqual(pool[0]["limit_up_reason"], "存储芯片")
         self.assertIn("date_ms", calls[1][1])
+
+    def test_limit_up_pool_rejects_invalid_date_without_http(self):
+        fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        with patch("data_provider.hithink_fetcher.requests.get") as get:
+            self.assertIsNone(fetcher.get_limit_up_pool(date="bad-date"))
+            self.assertIsNone(fetcher.get_limit_up_pool(date="2026-13-40"))
+        get.assert_not_called()
+
+    def test_special_data_permission_denials_are_isolated(self):
+        fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        with patch(
+            "data_provider.hithink_fetcher.requests.get",
+            return_value=_Response({"code": 2003, "message": "denied"}),
+        ):
+            self.assertIsNone(fetcher.get_dragon_tiger_list())
+
+        self.assertFalse(fetcher.is_available("dragon_tiger"))
+        self.assertTrue(fetcher.is_available("hot_stocks"))
+        self.assertTrue(fetcher.is_available("limit_up_pool"))
 
     def test_dragon_tiger_and_financial_indicators(self):
         fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)

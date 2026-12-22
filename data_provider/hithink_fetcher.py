@@ -991,6 +991,32 @@ class HiThinkFetcher(BaseFetcher):
                 return name
         return None
 
+    @staticmethod
+    def _normalize_date_arg(value: Any) -> Optional[str]:
+        raw = str(value).strip()
+        if re.fullmatch(r"\d{8}", raw):
+            normalized = f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}"
+        elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+            normalized = raw
+        else:
+            return None
+        try:
+            datetime.strptime(normalized, "%Y-%m-%d")
+        except ValueError:
+            return None
+        return normalized
+
+    @staticmethod
+    def _normalize_limit_time(value: Any) -> str:
+        text = str(value or "").strip()
+        if not text:
+            return ""
+        if re.fullmatch(r"\d{2}:\d{2}", text):
+            return text.replace(":", "") + "00"
+        if re.fullmatch(r"\d{2}:\d{2}:\d{2}", text):
+            return text.replace(":", "")
+        return text
+
     def get_main_indices(self, region: str = "cn") -> Optional[List[Dict[str, Any]]]:
         """Fetch main A-share index snapshots via HiThink."""
         if region != "cn" or not self.is_available("index_snapshot"):
@@ -1020,13 +1046,15 @@ class HiThinkFetcher(BaseFetcher):
             row = by_symbol.get(symbol)
             if not row:
                 continue
-            current = self._finite_float(row.get("last_price")) or 0.0
+            current = self._finite_float(row.get("last_price"))
+            if current is None or current <= 0:
+                continue
             prev_close = self._finite_float(row.get("prev_price")) or 0.0
             high = self._finite_float(row.get("high_price")) or 0.0
             low = self._finite_float(row.get("low_price")) or 0.0
             change = self._finite_float(row.get("price_change"))
             if change is None:
-                change = current - prev_close if current or prev_close else 0.0
+                change = current - prev_close if prev_close > 0 else 0.0
             change_pct = self._finite_float(row.get("price_change_ratio_pct"))
             if change_pct is None:
                 change_pct = ((current / prev_close) - 1) * 100 if prev_close > 0 else 0.0
@@ -1099,18 +1127,22 @@ class HiThinkFetcher(BaseFetcher):
                 if board_type:
                     board["type"] = board_type
                 boards.append(board)
-        return boards or None
+        if not boards:
+            return None
+        # Put industry memberships first while preserving upstream order inside each group.
+        boards.sort(key=lambda item: 0 if str(item.get("type") or "").strip().lower() == "industry" else 1)
+        return boards
 
     def get_hot_stocks(self, n: int = 10) -> Optional[List[Dict[str, Any]]]:
         """Fetch THS A-share hot stocks list."""
-        if not self.is_available("special_data"):
+        if not self.is_available("hot_stocks"):
             return None
         limit = max(1, min(int(n), _MAX_BATCH_SIZE))
         try:
             payload = self._request(
                 _HOT_STOCK_LIST_PATH,
                 {"period": "day", "limit": limit},
-                capability="special_data",
+                capability="hot_stocks",
             )
         except DataFetchError:
             return None
@@ -1144,8 +1176,12 @@ class HiThinkFetcher(BaseFetcher):
         date: Optional[str] = None,
         n: int = 20,
     ) -> Optional[List[Dict[str, Any]]]:
-        """Fetch A-share limit-up pool ordered by consecutive boards descending."""
-        if not self.is_available("special_data"):
+        """Fetch A-share limit-up pool ordered by consecutive boards descending.
+
+        ``first_limit_time`` is normalized to ``HHMMSS`` to match AkShare.
+        ``break_count`` preserves upstream ``null`` as ``None``.
+        """
+        if not self.is_available("limit_up_pool"):
             return None
         size = max(1, min(int(n), 200))
         params: Dict[str, Any] = {
@@ -1154,23 +1190,16 @@ class HiThinkFetcher(BaseFetcher):
             "sort_field": "continue_day_cnt",
             "sort_dir": "desc",
         }
-        if date:
-            raw = str(date).strip()
-            normalized_date: Optional[str] = None
-            if re.fullmatch(r"\d{8}", raw):
-                normalized_date = f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}"
-            elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
-                normalized_date = raw
-            if normalized_date:
-                try:
-                    params["date_ms"] = self._date_to_ms(normalized_date)
-                except ValueError:
-                    return None
+        if date is not None and str(date).strip() != "":
+            normalized_date = self._normalize_date_arg(date)
+            if normalized_date is None:
+                return None
+            params["date_ms"] = self._date_to_ms(normalized_date)
         try:
             payload = self._request(
                 _LIMIT_UP_POOL_PATH,
                 params,
-                capability="special_data",
+                capability="limit_up_pool",
             )
         except DataFetchError:
             return None
@@ -1195,7 +1224,7 @@ class HiThinkFetcher(BaseFetcher):
                     "amount": None,
                     "turnover_rate": None,
                     "seal_amount": self._finite_float(row.get("seal_money")),
-                    "first_limit_time": str(row.get("limit_up_time") or "").strip(),
+                    "first_limit_time": self._normalize_limit_time(row.get("limit_up_time")),
                     "last_limit_time": "",
                     "break_count": safe_int(row.get("open_times")),
                     "limit_stat": str(row.get("continue_day_text") or "").strip(),
@@ -1212,21 +1241,19 @@ class HiThinkFetcher(BaseFetcher):
         board_type: str = "all",
     ) -> Optional[Dict[str, Any]]:
         """Fetch A-share dragon-tiger list (all / org / hot_money)."""
-        if board_type not in _VALID_DRAGON_TIGER_BOARDS or not self.is_available("special_data"):
+        if board_type not in _VALID_DRAGON_TIGER_BOARDS or not self.is_available("dragon_tiger"):
             return None
         params: Dict[str, Any] = {"board_type": board_type}
-        if date:
-            raw = str(date).strip()
-            if re.fullmatch(r"\d{8}", raw):
-                raw = f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}"
-            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        if date is not None and str(date).strip() != "":
+            normalized_date = self._normalize_date_arg(date)
+            if normalized_date is None:
                 return None
-            params["date"] = raw
+            params["date"] = normalized_date
         try:
             payload = self._request(
                 _DRAGON_TIGER_LIST_PATH,
                 params,
-                capability="special_data",
+                capability="dragon_tiger",
             )
         except DataFetchError:
             return None
