@@ -1001,6 +1001,41 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 self._log_context(),
                 len(all_news),
             )
+            if self.region == "cn" and callable(getattr(self.search_service, "get_market_flashes", None)):
+                try:
+                    flashes = self.search_service.get_market_flashes(limit=4) or []
+                    if flashes:
+                        seen_keys = {
+                            (self._get_news_field(item, "url") or self._get_news_field(item, "title"))
+                            for item in all_news
+                        }
+                        unique_flashes = [
+                            item for item in flashes
+                            if (self._get_news_field(item, "url") or self._get_news_field(item, "title")) not in seen_keys
+                        ][:3]
+                        # Interleave flashes and web results so prompt news[:6] preserves both sources.
+                        interleaved = []
+                        f_idx = 0
+                        w_idx = 0
+                        while f_idx < len(unique_flashes) or w_idx < len(all_news):
+                            if f_idx < len(unique_flashes):
+                                interleaved.append(unique_flashes[f_idx])
+                                f_idx += 1
+                            if w_idx < len(all_news):
+                                interleaved.append(all_news[w_idx])
+                                w_idx += 1
+                        all_news = interleaved
+                        logger.info(
+                            "[Market] %s action=search_market_flashes status=success count=%d",
+                            self._log_context(),
+                            len(unique_flashes),
+                        )
+                except Exception as flash_exc:
+                    logger.warning(
+                        "[Market] %s action=search_market_flashes status=failed error=%s",
+                        self._log_context(),
+                        flash_exc,
+                    )
             
         except Exception as e:
             logger.error("[Market] %s action=search_market_news status=failed error=%s", self._log_context(), e)

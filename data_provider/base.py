@@ -4886,6 +4886,61 @@ class DataFetcherManager:
         else:
             institution_payload = dict(institution_payload)
 
+        # Supplement A-share growth/quality ratios from HiThink when AkShare lacks fields or failed.
+        if not is_etf and market == "cn" and remaining_seconds > 0:
+            core_growth_keys = ("revenue_yoy", "net_profit_yoy", "roe", "gross_margin")
+            extra_growth_keys = ("net_margin", "debt_ratio", "net_profit_cash_content")
+            needs_hithink_fin = any(growth_payload.get(k) is None for k in core_growth_keys) or any(
+                growth_payload.get(k) is None for k in extra_growth_keys
+            )
+            hithink_fin_fetcher = (
+                self._get_fetcher_by_name("HiThinkFetcher", capability="financial_indicators")
+                if needs_hithink_fin
+                else None
+            )
+            if hithink_fin_fetcher is not None and hasattr(hithink_fin_fetcher, "get_financial_summary"):
+                fin_budget = min(fetch_timeout, remaining_seconds)
+                ht_fin, ht_fin_err, ht_fin_ms = self._run_with_timeout(
+                    lambda f=hithink_fin_fetcher: f.get_financial_summary(
+                        stock_code,
+                        reference_date=market_today,
+                    ),
+                    fin_budget,
+                    "financial_indicators_hithink",
+                    quarantine_key=("HiThinkFetcher", "financial_indicators"),
+                )
+                _consume_budget(ht_fin_ms)
+                if isinstance(ht_fin, dict) and ht_fin:
+                    for key, value in ht_fin.items():
+                        if key in ("report_date", "report_period"):
+                            continue
+                        if growth_payload.get(key) is None and value is not None:
+                            growth_payload[key] = value
+                    if not growth_payload.get("report_period") and ht_fin.get("report_period"):
+                        growth_payload["report_period"] = ht_fin["report_period"]
+                    if not growth_payload.get("report_date") and ht_fin.get("report_date"):
+                        growth_payload["report_date"] = ht_fin["report_date"]
+                    fr_payload = earnings_payload.get("financial_report")
+                    if isinstance(fr_payload, dict):
+                        fr_copy = dict(fr_payload)
+                        if not fr_copy.get("report_date") and ht_fin.get("report_date"):
+                            fr_copy["report_date"] = ht_fin["report_date"]
+                        if fr_copy.get("roe") is None and ht_fin.get("roe") is not None:
+                            fr_copy["roe"] = ht_fin["roe"]
+                        earnings_payload["financial_report"] = fr_copy
+                    elif ht_fin.get("roe") is not None or ht_fin.get("report_date"):
+                        earnings_payload["financial_report"] = {
+                            "report_date": ht_fin.get("report_date"),
+                            "roe": ht_fin.get("roe"),
+                        }
+                    bundle_chain.append(
+                        {"provider": "HiThinkFetcher", "result": "ok", "duration_ms": ht_fin_ms}
+                    )
+                    if bundle_status in ("failed", "not_supported"):
+                        bundle_status = "partial"
+                elif ht_fin_err:
+                    bundle_errors.append(f"HiThinkFetcher: {ht_fin_err}")
+
         # Derive TTM dividend yield from already-fetched quote price; avoid extra quote calls.
         earnings_extra_errors: List[str] = []
         dividend_payload = earnings_payload.get("dividend")
@@ -5205,33 +5260,126 @@ class DataFetcherManager:
                 [{"provider": "fundamental_pipeline", "result": "failed", "duration_ms": 0}],
                 ["fundamental stage timeout"],
             )
+        remaining_timeout = timeout
+        hithink_checked: Optional[Dict[str, Any]] = None
+        hithink_dt_chain: List[Dict[str, Any]] = []
+        hithink_dt_errors: List[str] = []
+        hithink_fetcher = self._get_fetcher_by_name("HiThinkFetcher", capability="dragon_tiger")
+        if hithink_fetcher is not None and hasattr(hithink_fetcher, "get_stock_dragon_tiger_flag"):
+            ht_budget = min(remaining_timeout, 5.0)
+            ht_payload, ht_err, ht_ms = self._run_with_timeout(
+                lambda f=hithink_fetcher: f.get_stock_dragon_tiger_flag(stock_code),
+                ht_budget,
+                "dragon_tiger_hithink",
+                quarantine_key=("HiThinkFetcher", "dragon_tiger"),
+            )
+            remaining_timeout = max(0.0, remaining_timeout - ht_ms / 1000.0)
+            if isinstance(ht_payload, dict):
+                hithink_checked = ht_payload
+                if ht_payload.get("is_on_list"):
+                    return self._build_fundamental_block(
+                        "ok",
+                        {
+                            "is_on_list": True,
+                            "recent_count": int(ht_payload.get("recent_count", 1)),
+                            "latest_date": ht_payload.get("latest_date") or ht_payload.get("trade_date"),
+                            "net_value": ht_payload.get("net_value"),
+                            "buy_value": ht_payload.get("buy_value"),
+                            "sell_value": ht_payload.get("sell_value"),
+                            "org_net_value": ht_payload.get("org_net_value"),
+                            "hot_money_net_value": ht_payload.get("hot_money_net_value"),
+                            "range_days": ht_payload.get("range_days"),
+                            "hot_rank": ht_payload.get("hot_rank"),
+                        },
+                        [{"provider": "HiThinkFetcher", "result": "ok", "duration_ms": ht_ms}],
+                        [],
+                    )
+                hithink_dt_chain.append(
+                    {"provider": "HiThinkFetcher", "result": "partial", "duration_ms": ht_ms}
+                )
+            elif ht_err:
+                hithink_dt_errors.append(f"HiThinkFetcher: {ht_err}")
+
+        if remaining_timeout <= 0:
+            if hithink_checked is not None:
+                return self._build_fundamental_block(
+                    "partial",
+                    {
+                        "is_on_list": False,
+                        "recent_count": 0,
+                        "latest_date": None,
+                        "checked_trade_date": hithink_checked.get("trade_date"),
+                        "note": "latest_trade_date_only",
+                    },
+                    hithink_dt_chain,
+                    hithink_dt_errors,
+                )
+            return self._build_fundamental_block(
+                "failed",
+                {},
+                hithink_dt_chain or [{"provider": "fundamental_pipeline", "result": "failed", "duration_ms": 0}],
+                hithink_dt_errors or ["fundamental stage timeout"],
+            )
+
         payload, err, cost_ms = self._run_with_retry(
             lambda: self._fundamental_adapter.get_dragon_tiger_flag(stock_code),
-            timeout,
+            remaining_timeout,
             "dragon_tiger",
             quarantine_key=("akshare", "dragon_tiger"),
         )
         if not isinstance(payload, dict):
+            if hithink_checked is not None:
+                return self._build_fundamental_block(
+                    "partial",
+                    {
+                        "is_on_list": False,
+                        "recent_count": 0,
+                        "latest_date": None,
+                        "checked_trade_date": hithink_checked.get("trade_date"),
+                        "note": "latest_trade_date_only",
+                    },
+                    hithink_dt_chain,
+                    hithink_dt_errors + ([err] if err else []),
+                )
             return self._build_fundamental_block(
                 "failed",
                 {},
                 [{"provider": "fundamental_pipeline", "result": "failed", "duration_ms": cost_ms}],
-                [err or "dragon_tiger failed"],
+                hithink_dt_errors + [err or "dragon_tiger failed"],
+            )
+        ak_status = payload.get("status") if isinstance(payload.get("status"), str) else "partial"
+        if ak_status in ("failed", "not_supported") and hithink_checked is not None:
+            return self._build_fundamental_block(
+                "partial",
+                {
+                    "is_on_list": False,
+                    "recent_count": 0,
+                    "latest_date": None,
+                    "checked_trade_date": hithink_checked.get("trade_date"),
+                    "note": "latest_trade_date_only",
+                },
+                hithink_dt_chain + self._normalize_source_chain(
+                    payload.get("source_chain", []),
+                    "dragon_tiger",
+                    ak_status,
+                    cost_ms,
+                ),
+                hithink_dt_errors + list(payload.get("errors", [])) + ([err] if err else []),
             )
         return self._build_fundamental_block(
-            (payload.get("status") if isinstance(payload.get("status"), str) else "partial"),
+            ak_status,
             {
                 "is_on_list": bool(payload.get("is_on_list", False)),
                 "recent_count": int(payload.get("recent_count", 0)),
                 "latest_date": payload.get("latest_date"),
             },
-            self._normalize_source_chain(
+            hithink_dt_chain + self._normalize_source_chain(
                 payload.get("source_chain", []),
                 "dragon_tiger",
                 str(payload.get("status", "ok")),
                 cost_ms,
             ),
-            list(payload.get("errors", [])) + ([err] if err else []),
+            hithink_dt_errors + list(payload.get("errors", [])) + ([err] if err else []),
         )
 
     def get_board_context(self, stock_code: str, budget_seconds: Optional[float] = None) -> Dict[str, Any]:

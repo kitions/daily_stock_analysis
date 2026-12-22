@@ -3,10 +3,13 @@
 
 import logging
 import os
+import sys
 import tempfile
+import types
 import unittest
 from datetime import date
-from unittest.mock import patch
+from threading import RLock
+from unittest.mock import MagicMock, patch
 
 import pandas as pd
 
@@ -1054,6 +1057,276 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
         self.assertTrue(fetcher.is_available("stock_news"))
         self.assertTrue(fetcher.is_available("fund_news"))
         self.assertTrue(fetcher.is_available("news_flash"))
+
+    def test_dragon_tiger_cache_and_stock_flag(self):
+        fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        calls = []
+        payload = {
+            "code": 0,
+            "data": {
+                "trade_date": "2026-12-21",
+                "board_type": "all",
+                "stock_items": [
+                    {
+                        "thscode": "002467.SZ",
+                        "ticker": "002467",
+                        "net_value": -1000000.0,
+                        "buy_value": 5000000.0,
+                        "sell_value": 6000000.0,
+                        "org_net_value": 200000.0,
+                        "hot_money_net_value": -1200000.0,
+                        "range_days": 1,
+                        "hot_rank": 3,
+                    },
+                    {
+                        "thscode": "002467.SZ",
+                        "ticker": "002467",
+                        "net_value": -8164270.36,
+                        "buy_value": 768702590.46,
+                        "sell_value": 776866860.82,
+                        "org_net_value": 416220.94,
+                        "hot_money_net_value": 62108849.0,
+                        "range_days": 3,
+                        "hot_rank": 1,
+                    },
+                ],
+            },
+        }
+
+        def _fake_get(url, params=None, headers=None, timeout=None):
+            calls.append((url, params))
+            return _Response(payload)
+
+        with patch("data_provider.hithink_fetcher.requests.get", side_effect=_fake_get):
+            hit = fetcher.get_stock_dragon_tiger_flag("002467")
+            miss = fetcher.get_stock_dragon_tiger_flag("000883")
+
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(hit["is_on_list"])
+        self.assertEqual(hit["recent_count"], 2)
+        self.assertEqual(hit["latest_date"], "2026-12-21")
+        self.assertEqual(hit["net_value"], -8164270.36)
+        self.assertEqual(hit["org_net_value"], 416220.94)
+        self.assertEqual(hit["range_days"], 3)
+        self.assertFalse(miss["is_on_list"])
+        self.assertEqual(miss["trade_date"], "2026-12-21")
+
+    def test_financial_summary_normalization_and_period_fallback(self):
+        from datetime import date
+
+        fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        calls = []
+
+        def _fake_get(url, params=None, headers=None, timeout=None):
+            calls.append(params["report"])
+            if params["report"] == "2026-3":
+                return _Response({"code": 0, "data": {"thscode": "000883.SZ", "report": "2026-3", "abilities": []}})
+            return _Response({
+                "code": 0,
+                "data": {
+                    "thscode": "000883.SZ",
+                    "report": "2026-2",
+                    "abilities": [
+                        {"ability": "growth", "indicators": [
+                            {"index_id": "calculate_operating_income_yoy_growth_ratio", "value": "-2.68095700"},
+                            {"index_id": "calculate_parent_holder_net_profit_yoy_growth_ratio", "value": "-37.65587200"},
+                        ]},
+                        {"ability": "profitability", "indicators": [
+                            {"index_id": "index_weighted_avg_roe", "value": "3.8900"},
+                            {"index_id": "index_deduct_weighted_avg_roe", "value": "2.6800"},
+                            {"index_id": "sale_gross_margin", "value": "25.8735"},
+                            {"index_id": "sale_net_interest_ratio", "value": "12.1059"},
+                        ]},
+                        {"ability": "solvency", "indicators": [
+                            {"index_id": "assets_debt_ratio", "value": "54.4632"},
+                            {"index_id": "current_ratio", "value": "0.5270"},
+                        ]},
+                        {"ability": "cash-flow", "indicators": [
+                            {"index_id": "net_profit_cash_content", "value": "405.52432300"},
+                        ]},
+                    ],
+                },
+            })
+
+        with patch("data_provider.hithink_fetcher.requests.get", side_effect=_fake_get):
+            summary = fetcher.get_financial_summary("000883", reference_date=date(2026, 12, 22))
+
+        self.assertEqual(calls, ["2026-3", "2026-2"])
+        self.assertEqual(summary["report_period"], "2026-2")
+        self.assertEqual(summary["report_date"], "2026-06-30")
+        self.assertEqual(summary["revenue_yoy"], -2.681)
+        self.assertEqual(summary["net_profit_yoy"], -37.6559)
+        self.assertEqual(summary["roe"], 3.89)
+        self.assertEqual(summary["deduct_roe"], 2.68)
+        self.assertEqual(summary["gross_margin"], 25.8735)
+        self.assertEqual(summary["net_margin"], 12.1059)
+        self.assertEqual(summary["debt_ratio"], 54.4632)
+        self.assertEqual(summary["current_ratio"], 0.527)
+        self.assertEqual(summary["net_profit_cash_content"], 405.5243)
+
+    def test_manager_dragon_tiger_and_fundamental_supplement(self):
+        manager = DataFetcherManager.__new__(DataFetcherManager)
+        manager._fetchers_lock = RLock()
+        manager._fetchers = []
+        manager._fetchers_by_name = {}
+        manager._fundamental_cache = {}
+        manager._fundamental_cache_lock = RLock()
+        manager._fundamental_adapter = MagicMock()
+        manager._run_with_timeout = lambda fn, timeout, label, quarantine_key=None: (fn(), None, 5)
+        manager._run_with_retry = lambda fn, timeout, label, quarantine_key=None: (fn(), None, 5)
+
+        fake_ht = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        fake_ht.get_stock_dragon_tiger_flag = MagicMock(return_value={
+            "trade_date": "2026-12-21",
+            "is_on_list": True,
+            "recent_count": 1,
+            "latest_date": "2026-12-21",
+            "net_value": -8164270.36,
+            "buy_value": 10000000.0,
+            "sell_value": 18164270.36,
+            "org_net_value": 416220.94,
+            "hot_money_net_value": -8580491.3,
+            "range_days": 3,
+            "hot_rank": 1,
+        })
+        fake_ht.get_financial_summary = MagicMock(return_value={
+            "report_period": "2026-3",
+            "report_date": "2026-09-30",
+            "revenue_yoy": -2.68,
+            "net_profit_yoy": -37.66,
+            "roe": 3.89,
+            "deduct_roe": 2.68,
+            "gross_margin": 25.87,
+            "net_margin": 12.11,
+            "debt_ratio": 54.46,
+            "current_ratio": 0.53,
+            "net_profit_cash_content": 405.52,
+        })
+        manager._fetchers = [fake_ht]
+        manager._fetchers_by_name = {"HiThinkFetcher": fake_ht}
+
+        dt_hit = manager.get_dragon_tiger_context("002467", budget_seconds=5.0)
+        self.assertEqual(dt_hit["status"], "ok")
+        self.assertTrue(dt_hit["data"]["is_on_list"])
+        self.assertEqual(dt_hit["data"]["org_net_value"], 416220.94)
+        manager._fundamental_adapter.get_dragon_tiger_flag.assert_not_called()
+
+        fake_ht.get_stock_dragon_tiger_flag.return_value = {
+            "trade_date": "2026-12-21",
+            "is_on_list": False,
+            "recent_count": 0,
+        }
+        manager._fundamental_adapter.get_dragon_tiger_flag.return_value = {"status": "failed", "errors": ["em down"]}
+        dt_miss = manager.get_dragon_tiger_context("000883", budget_seconds=5.0)
+        self.assertEqual(dt_miss["status"], "partial")
+        self.assertEqual(dt_miss["data"]["checked_trade_date"], "2026-12-21")
+        self.assertEqual(dt_miss["data"]["note"], "latest_trade_date_only")
+
+        manager._fundamental_adapter.get_fundamental_bundle.return_value = {
+            "status": "failed",
+            "growth": {},
+            "earnings": {},
+            "institution": {},
+            "source_chain": [],
+            "errors": ["akshare failed"],
+        }
+        manager.get_capital_flow_context = MagicMock(return_value={
+            "status": "not_supported", "data": {}, "source_chain": [], "errors": []
+        })
+        manager.get_board_context = MagicMock(return_value={
+            "status": "not_supported", "data": {}, "source_chain": [], "errors": []
+        })
+        ctx = manager.get_fundamental_context("000883", budget_seconds=10.0, realtime_quote=None)
+        self.assertEqual(ctx["growth"]["status"], "ok")
+        self.assertEqual(ctx["growth"]["data"]["gross_margin"], 25.87)
+        self.assertEqual(ctx["earnings"]["data"]["financial_report"]["report_date"], "2026-09-30")
+        self.assertEqual(ctx["earnings"]["data"]["financial_report"]["roe"], 3.89)
+        self.assertNotIn("revenue", ctx["earnings"]["data"]["financial_report"])
+
+    def test_market_flashes_and_prompt_blocks(self):
+        fake_np = types.ModuleType("newspaper")
+        fake_np.Article = MagicMock
+        fake_np.Config = MagicMock
+        with patch.dict(sys.modules, {"newspaper": fake_np} if "newspaper" not in sys.modules else {}):
+            from src.search_service import SearchResponse, SearchResult, SearchService
+            from src.market_analyzer import MarketAnalyzer
+            from src.analyzer import GeminiAnalyzer
+
+        service = SearchService(hithink_api_key="unit-test-key")
+        with patch.object(
+            service._hithink_fetcher,
+            "get_news_flash",
+            return_value=[
+                {"title": "央行流动性投放", "summary": "逆回购摘要", "url": "https://flash/1", "published_date": "2026-12-22", "source": "同花顺快讯"},
+                {"title": "重复新闻", "summary": "dup", "url": "https://web/1", "published_date": "2026-12-22", "source": "同花顺快讯"},
+            ],
+        ):
+            flashes = service.get_market_flashes(limit=4)
+        self.assertEqual(len(flashes), 2)
+        self.assertEqual(flashes[0].source, "同花顺快讯")
+
+        web_resp = SearchResponse(
+            query="A股大盘",
+            results=[SearchResult(title="收盘综述", snippet="summary", url="https://web/1", source="Tavily", published_date="2026-12-22")],
+            provider="Tavily",
+            success=True,
+        )
+        fake_search = MagicMock()
+        fake_search.search_stock_news.return_value = web_resp
+        fake_search.get_market_flashes.return_value = flashes
+
+        cn_ma = MarketAnalyzer(search_service=fake_search, region="cn")
+        merged_cn = cn_ma.search_market_news()
+        self.assertEqual(merged_cn[0].title, "央行流动性投放")
+        self.assertEqual(merged_cn[1].title, "收盘综述")
+        self.assertTrue(all(item.title != "重复新闻" for item in merged_cn))
+
+        fake_search.get_market_flashes.reset_mock()
+        us_ma = MarketAnalyzer(search_service=fake_search, region="us")
+        us_ma.search_market_news()
+        fake_search.get_market_flashes.assert_not_called()
+
+        analyzer = GeminiAnalyzer.__new__(GeminiAnalyzer)
+        prompt = analyzer._format_prompt({
+            "code": "002467",
+            "name": "二六三",
+            "date": "2026-12-22",
+            "today": {"close": 6.5, "open": 6.2, "high": 6.6, "low": 6.1, "pct_chg": 4.8},
+            "fundamental_context": {
+                "growth": {
+                    "status": "ok",
+                    "data": {
+                        "report_date": "2026-09-30",
+                        "revenue_yoy": -2.68,
+                        "net_profit_yoy": -37.66,
+                        "gross_margin": 25.87,
+                        "net_margin": 12.11,
+                        "debt_ratio": 54.46,
+                        "net_profit_cash_content": 405.52,
+                    },
+                },
+                "dragon_tiger": {
+                    "status": "ok",
+                    "data": {
+                        "is_on_list": True,
+                        "latest_date": "2026-12-21",
+                        "range_days": 3,
+                        "net_value": -8164270.36,
+                        "org_net_value": 416220.94,
+                        "hot_money_net_value": 62108849.0,
+                        "buy_value": 768702590.46,
+                        "sell_value": 776866860.82,
+                    },
+                },
+            },
+        }, "二六三")
+        self.assertIn("成长与财务质量指标", prompt)
+        self.assertIn("25.87%", prompt)
+        self.assertIn("405.52%", prompt)
+        self.assertIn("龙虎榜动态", prompt)
+        self.assertIn("-816.43 万元", prompt)
+        self.assertIn("41.62 万元", prompt)
+        self.assertIn("6210.88 万元", prompt)
 
     @staticmethod
     def _capture(calls, responses):

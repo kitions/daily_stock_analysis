@@ -5434,6 +5434,64 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 > 若上述字段为 N/A 或缺失，请明确写“数据缺失，无法判断”，禁止编造。
 """
 
+        # 添加成长与财务质量指标（仅当结构化字段存在非空值时注入，保持严格增量）
+        growth_block = (
+            fundamental_context.get("growth", {})
+            if isinstance(fundamental_context, dict)
+            else {}
+        )
+        growth_data = (
+            growth_block.get("data", {})
+            if isinstance(growth_block, dict)
+            else {}
+        )
+        growth_fields = (
+            "revenue_yoy",
+            "net_profit_yoy",
+            "gross_margin",
+            "net_margin",
+            "deduct_roe",
+            "debt_ratio",
+            "current_ratio",
+            "net_profit_cash_content",
+        )
+        if isinstance(growth_data, dict) and any(growth_data.get(k) is not None for k in growth_fields):
+            def _fmt_pct(val: Any) -> str:
+                return f"{val:.2f}%" if isinstance(val, (int, float)) else "N/A"
+            def _fmt_num(val: Any) -> str:
+                return f"{val:.2f}" if isinstance(val, (int, float)) else "N/A"
+            g_period = growth_data.get("report_date") or growth_data.get("report_period") or "N/A"
+            if english:
+                prompt += f"""
+### Growth & Financial Quality Indicators
+| Indicator | Value | Note |
+|------|------|------|
+| Report Period | {g_period} | |
+| Revenue YoY | {_fmt_pct(growth_data.get('revenue_yoy'))} | |
+| Net Profit YoY | {_fmt_pct(growth_data.get('net_profit_yoy'))} | |
+| Gross Margin | {_fmt_pct(growth_data.get('gross_margin'))} | |
+| Net Margin | {_fmt_pct(growth_data.get('net_margin'))} | |
+| Deducted Weighted ROE | {_fmt_pct(growth_data.get('deduct_roe'))} | |
+| Debt-to-Asset Ratio | {_fmt_pct(growth_data.get('debt_ratio'))} | |
+| Current Ratio | {_fmt_num(growth_data.get('current_ratio'))} | |
+| Net Profit Cash Content | {_fmt_pct(growth_data.get('net_profit_cash_content'))} | >100% indicates strong cash conversion |
+"""
+            else:
+                prompt += f"""
+### 成长与财务质量指标
+| 指标 | 数值 | 说明 |
+|------|------|------|
+| 报告期 | {g_period} | |
+| 营收同比 | {_fmt_pct(growth_data.get('revenue_yoy'))} | |
+| 归母净利同比 | {_fmt_pct(growth_data.get('net_profit_yoy'))} | |
+| 销售毛利率 | {_fmt_pct(growth_data.get('gross_margin'))} | |
+| 销售净利率 | {_fmt_pct(growth_data.get('net_margin'))} | |
+| 扣非加权 ROE | {_fmt_pct(growth_data.get('deduct_roe'))} | |
+| 资产负债率 | {_fmt_pct(growth_data.get('debt_ratio'))} | |
+| 流动比率 | {_fmt_num(growth_data.get('current_ratio'))} | |
+| 净利润现金含量 | {_fmt_pct(growth_data.get('net_profit_cash_content'))} | 高于 100% 代表盈利含金量较高 |
+"""
+
         capital_flow_block = (
             fundamental_context.get("capital_flow", {})
             if isinstance(fundamental_context, dict)
@@ -5548,6 +5606,53 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | 资料日期 | {institution_data.get('date', 'N/A')} | 来源 {institution_data.get('source', 'N/A')} |
 
 > 三大法人是台股的筹码过滤器（相当于 A 股主力资金/龙虎榜的角色，但口径不同、不可混用）：外资与投信同向净买支持价格、同向净卖压制价格。请据此判断台股筹码结构，不要在有本数据时写“筹码结构：数据缺失”。
+"""
+
+        # 添加 A 股龙虎榜上榜明细（仅在上榜时注入）
+        dragon_tiger_block = (
+            fundamental_context.get("dragon_tiger", {})
+            if isinstance(fundamental_context, dict)
+            else {}
+        )
+        dragon_tiger_data = (
+            dragon_tiger_block.get("data", {})
+            if isinstance(dragon_tiger_block, dict)
+            else {}
+        )
+        if isinstance(dragon_tiger_data, dict) and dragon_tiger_data.get("is_on_list"):
+            dt_lang = report_language if english else None
+            def _fmt_dt_amt(val: Any) -> str:
+                if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+                    return "N/A"
+                sign = "-" if val < 0 else ""
+                formatted = self._format_amount(abs(val), dt_lang) if english else self._format_amount(abs(val))
+                return f"{sign}{formatted}"
+            dt_date = dragon_tiger_data.get("latest_date") or "N/A"
+            dt_range = dragon_tiger_data.get("range_days")
+            dt_range_text = f"{dt_range}日" if (not english and dt_range) else (f"{dt_range}d" if dt_range else "N/A")
+            if english:
+                prompt += f"""
+### Dragon-Tiger List Activity (latest list)
+| Indicator | Value |
+|------|------|
+| Trade Date | {dt_date} |
+| Window | {dt_range_text} |
+| Net Buy/Sell | {_fmt_dt_amt(dragon_tiger_data.get('net_value'))} |
+| Institutional Net | {_fmt_dt_amt(dragon_tiger_data.get('org_net_value'))} |
+| Hot-Money Net | {_fmt_dt_amt(dragon_tiger_data.get('hot_money_net_value'))} |
+| Buy / Sell Value | {_fmt_dt_amt(dragon_tiger_data.get('buy_value'))} / {_fmt_dt_amt(dragon_tiger_data.get('sell_value'))} |
+"""
+            else:
+                prompt += f"""
+### 龙虎榜动态（近期上榜）
+| 指标 | 数值 |
+|------|------|
+| 上榜日期 | {dt_date} |
+| 统计口径 | {dt_range_text} |
+| 龙虎榜净额 | {_fmt_dt_amt(dragon_tiger_data.get('net_value'))} |
+| 机构席位净额 | {_fmt_dt_amt(dragon_tiger_data.get('org_net_value'))} |
+| 游资席位净额 | {_fmt_dt_amt(dragon_tiger_data.get('hot_money_net_value'))} |
+| 买入 / 卖出总额 | {_fmt_dt_amt(dragon_tiger_data.get('buy_value'))} / {_fmt_dt_amt(dragon_tiger_data.get('sell_value'))} |
 """
 
         # 添加筹码分布数据

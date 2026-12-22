@@ -82,6 +82,19 @@ _MAX_WINDOW_DAYS = 3600
 _MAX_ETF_WINDOW_DAYS = 1800
 _MAX_BATCH_SIZE = 100
 _QUOTE_CACHE_TTL_SECONDS = 30.0
+_DRAGON_TIGER_CACHE_TTL_SECONDS = 300.0
+_FINANCIAL_METRIC_MAP = {
+    "calculate_operating_income_yoy_growth_ratio": "revenue_yoy",
+    "calculate_parent_holder_net_profit_yoy_growth_ratio": "net_profit_yoy",
+    "index_weighted_avg_roe": "roe",
+    "index_deduct_weighted_avg_roe": "deduct_roe",
+    "sale_gross_margin": "gross_margin",
+    "sale_net_interest_ratio": "net_margin",
+    "assets_debt_ratio": "debt_ratio",
+    "current_ratio": "current_ratio",
+    "net_profit_cash_content": "net_profit_cash_content",
+}
+_QUARTER_END_DATES = {1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31"}
 _AUTH_CODES = {2001}
 _CAPABILITY_DENIED_CODE = 2003
 _PERMISSION_CODE = 2004
@@ -136,6 +149,7 @@ class HiThinkFetcher(BaseFetcher):
         self._daily_cache: Dict[Tuple[str, str], pd.DataFrame] = {}
         self._daily_coverage: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
         self._quote_cache: Dict[str, Tuple[float, UnifiedRealtimeQuote]] = {}
+        self._dragon_tiger_cache: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
         self._names: Dict[str, str] = {}
         self._last_error = ""
         self._successful = False
@@ -1249,15 +1263,23 @@ class HiThinkFetcher(BaseFetcher):
         date: Optional[str] = None,
         board_type: str = "all",
     ) -> Optional[Dict[str, Any]]:
-        """Fetch A-share dragon-tiger list (all / org / hot_money)."""
+        """Fetch A-share dragon-tiger list (all / org / hot_money) with short TTL cache."""
         if board_type not in _VALID_DRAGON_TIGER_BOARDS or not self.is_available("dragon_tiger"):
             return None
+        normalized_date = ""
         params: Dict[str, Any] = {"board_type": board_type}
         if date is not None and str(date).strip() != "":
-            normalized_date = self._normalize_date_arg(date)
-            if normalized_date is None:
+            parsed = self._normalize_date_arg(date)
+            if parsed is None:
                 return None
-            params["date"] = normalized_date
+            normalized_date = parsed
+            params["date"] = parsed
+        cache_key = (normalized_date, board_type)
+        now = time.monotonic()
+        with self._lock:
+            cached = self._dragon_tiger_cache.get(cache_key)
+            if cached and now < cached[0]:
+                return deepcopy(cached[1])
         try:
             payload = self._request(
                 _DRAGON_TIGER_LIST_PATH,
@@ -1267,7 +1289,144 @@ class HiThinkFetcher(BaseFetcher):
         except DataFetchError:
             return None
         data = payload.get("data")
-        return data if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            return None
+        with self._lock:
+            self._dragon_tiger_cache[cache_key] = (
+                time.monotonic() + _DRAGON_TIGER_CACHE_TTL_SECONDS,
+                deepcopy(data),
+            )
+        return data
+
+    def get_stock_dragon_tiger_flag(
+        self,
+        stock_code: str,
+        date: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Check whether an A-share stock appears on the latest dragon-tiger list."""
+        try:
+            thscode, pure_code = self._thscode(stock_code)
+        except DataFetchError:
+            return None
+        data = self.get_dragon_tiger_list(date=date, board_type="all")
+        if not isinstance(data, dict):
+            return None
+        items = data.get("stock_items")
+        if not isinstance(items, list):
+            return None
+        trade_date = str(data.get("trade_date") or "").strip() or None
+        matches: List[Dict[str, Any]] = []
+        for row in items:
+            if not isinstance(row, dict):
+                continue
+            row_thscode = str(row.get("thscode") or "").strip().upper()
+            row_ticker = str(row.get("ticker") or "").strip()
+            if row_thscode == thscode or row_ticker == pure_code:
+                matches.append(row)
+        if not matches:
+            return {
+                "trade_date": trade_date,
+                "is_on_list": False,
+                "recent_count": 0,
+            }
+        # Prefer the row with the largest absolute net value to avoid double-counting overlapping 1-day/3-day rows.
+        primary = max(
+            matches,
+            key=lambda row: abs(safe_float(row.get("net_value")) or 0.0),
+        )
+        return {
+            "trade_date": trade_date,
+            "is_on_list": True,
+            "recent_count": len(matches),
+            "latest_date": trade_date,
+            "net_value": safe_float(primary.get("net_value")),
+            "buy_value": safe_float(primary.get("buy_value")),
+            "sell_value": safe_float(primary.get("sell_value")),
+            "org_net_value": safe_float(primary.get("org_net_value")),
+            "hot_money_net_value": safe_float(primary.get("hot_money_net_value")),
+            "range_days": safe_int(primary.get("range_days")),
+            "hot_rank": safe_int(primary.get("hot_rank")),
+        }
+
+    @staticmethod
+    def _candidate_report_periods(reference_date: Optional[Any] = None) -> List[str]:
+        """Return candidate ``YYYY-Q`` periods ordered from newest likely published to fallback."""
+        if reference_date is not None and hasattr(reference_date, "year") and hasattr(reference_date, "month"):
+            year, month = int(reference_date.year), int(reference_date.month)
+        else:
+            now = datetime.now(_SHANGHAI)
+            year, month = now.year, now.month
+        if month <= 3:
+            pairs = ((year - 1, 4), (year - 1, 3))
+        elif month == 4:
+            pairs = ((year, 1), (year - 1, 4), (year - 1, 3))
+        elif month <= 7:
+            pairs = ((year, 1), (year - 1, 4))
+        elif month <= 9:
+            pairs = ((year, 2), (year, 1))
+        else:
+            pairs = ((year, 3), (year, 2))
+        return [f"{y}-{q}" for y, q in pairs]
+
+    @staticmethod
+    def _normalize_financial_indicators_payload(
+        data: Dict[str, Any],
+        report_period: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Flatten Fuyao five-ability financial indicator payload into normalized ratios."""
+        abilities = data.get("abilities")
+        if not isinstance(abilities, list) or not abilities:
+            return None
+        metrics: Dict[str, Any] = {}
+        for ability in abilities:
+            if not isinstance(ability, dict):
+                continue
+            indicators = ability.get("indicators")
+            if not isinstance(indicators, list):
+                continue
+            for item in indicators:
+                if not isinstance(item, dict):
+                    continue
+                target_key = _FINANCIAL_METRIC_MAP.get(str(item.get("index_id") or "").strip())
+                if not target_key:
+                    continue
+                val = safe_float(item.get("value"))
+                if val is not None and math.isfinite(val):
+                    metrics[target_key] = round(val, 4)
+        if not metrics:
+            return None
+        period = str(data.get("report") or report_period).strip()
+        metrics["report_period"] = period
+        if _REPORT_PERIOD_RE.match(period):
+            year_s, q_s = period.split("-", 1)
+            suffix = _QUARTER_END_DATES.get(int(q_s))
+            if suffix:
+                metrics["report_date"] = f"{year_s}-{suffix}"
+        return metrics
+
+    def get_financial_summary(
+        self,
+        stock_code: str,
+        reference_date: Optional[Any] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Fetch latest published A-share financial indicator summary."""
+        try:
+            self._thscode(stock_code)
+        except DataFetchError:
+            return None
+        if not self.is_available("financial_indicators"):
+            return None
+        for period in self._candidate_report_periods(reference_date):
+            raw = self.get_financial_indicators(stock_code, period)
+            if not isinstance(raw, dict):
+                # Stop early if capability was just disabled (auth/permission/daily quota).
+                if not self.is_available("financial_indicators"):
+                    return None
+                continue
+            normalized = self._normalize_financial_indicators_payload(raw, period)
+            if normalized:
+                return normalized
+        return None
 
     def get_financial_indicators(
         self,

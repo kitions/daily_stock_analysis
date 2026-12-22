@@ -4716,6 +4716,36 @@ class SearchService:
             return response
         return None
 
+    def get_market_flashes(
+        self,
+        *,
+        tag_id: int = 21103,
+        limit: int = 4,
+    ) -> List[SearchResult]:
+        """Fetch recent structured market flashes from HiThink when configured."""
+        if self._hithink_fetcher is None:
+            return []
+        rows = self._hithink_fetcher.get_news_flash(tag_id=tag_id, limit=limit)
+        if not rows:
+            return []
+        results: List[SearchResult] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            title = str(row.get("title") or "").strip()
+            if not title:
+                continue
+            results.append(
+                SearchResult(
+                    title=title,
+                    snippet=str(row.get("summary") or title).strip(),
+                    url=str(row.get("url") or "").strip(),
+                    source=str(row.get("source") or "同花顺快讯").strip(),
+                    published_date=row.get("published_date"),
+                )
+            )
+        return results
+
     def search_comprehensive_intel(
         self,
         stock_code: str,
