@@ -554,6 +554,14 @@ class Scheduler:
 
             logger.info(f"Scheduled task completed - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
+            if os.getenv("PAPER_TRADING_ENABLED", "false").strip().lower() == "true":
+                try:
+                    from src.services.paper_trading_service import run_daily_paper_trading
+
+                    run_daily_paper_trading()
+                except Exception as paper_exc:
+                    logger.warning(f"[PaperTrading] Scheduled hook failed (non-fatal): {paper_exc}")
+
         except Exception as e:
             logger.exception(f"Scheduled task failed: {e}")
 
