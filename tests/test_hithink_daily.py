@@ -1001,6 +1001,60 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
         self.assertEqual(fin["report"], "2026-3")
         self.assertEqual(len(calls), 2)
 
+    def test_stock_notices_news_and_flash(self):
+        fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        calls = []
+
+        def _fake_get(url, params=None, headers=None, timeout=None):
+            calls.append((url, params))
+            if url.endswith("/api/news/notice/list"):
+                return _Response({"code": 0, "data": {"items": [
+                    {"seq": "101", "title": "湖北能源：2026年公告", "date": "2026-12-22", "pc_url": "http://news.10jqka.com.cn/a.shtml"},
+                ]}})
+            if url.endswith("/api/news/stock/timeline-list"):
+                return _Response({"code": 0, "data": {"items": [
+                    {"id": "1", "title": "湖北能源获增持", "summary": "增持摘要", "source": "证券时报", "publish_time_ms": HiThinkFetcher._date_to_ms("2026-12-22"), "jump_url": "https://news.10jqka.com.cn/b.shtml"},
+                ]}})
+            if url.endswith("/api/fund/news/article-list"):
+                return _Response({"code": 0, "data": {"item": [
+                    {"id": "f1", "title": "医疗ETF净流入", "summary": "ETF摘要", "source": "基金报", "publish_time_ms": HiThinkFetcher._date_to_ms("2026-12-22"), "url": "https://example.com/f1"},
+                ]}})
+            if url.endswith("/api/news/flash/list"):
+                return _Response({"code": 0, "data": {"items": [
+                    {"id": "n1", "seq": "99", "title": "快讯标题", "summary": "快讯摘要", "encoded_url": "https://news.10jqka.com.cn/c.shtml", "create_time_ms": HiThinkFetcher._date_to_ms("2026-12-22")},
+                ]}})
+            raise AssertionError(f"unexpected url: {url}")
+
+        with patch("data_provider.hithink_fetcher.requests.get", side_effect=_fake_get):
+            self.assertIsNone(fetcher.get_stock_notices("512170"))
+            self.assertIsNone(fetcher.get_news_flash(tag_id=99999))
+            notices = fetcher.get_stock_notices("000883", limit=5)
+            stock_news = fetcher.get_stock_news("000883", size=5)
+            etf_news = fetcher.get_stock_news("512170", size=5)
+            flashes = fetcher.get_news_flash(tag_id=21103, limit=5)
+
+        self.assertEqual(notices[0]["source"], "同花顺公告")
+        self.assertEqual(notices[0]["published_date"], "2026-12-22")
+        self.assertEqual(stock_news[0]["title"], "湖北能源获增持")
+        self.assertEqual(stock_news[0]["published_date"], "2026-12-22")
+        self.assertEqual(etf_news[0]["title"], "医疗ETF净流入")
+        self.assertEqual(etf_news[0]["url"], "https://example.com/f1")
+        self.assertEqual(flashes[0]["seq"], "99")
+        self.assertEqual(len(calls), 4)
+
+    def test_search_notice_permission_denial_is_isolated(self):
+        fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        with patch(
+            "data_provider.hithink_fetcher.requests.get",
+            return_value=_Response({"code": 2003, "message": "denied"}),
+        ):
+            self.assertIsNone(fetcher.get_stock_notices("000883"))
+
+        self.assertFalse(fetcher.is_available("stock_notices"))
+        self.assertTrue(fetcher.is_available("stock_news"))
+        self.assertTrue(fetcher.is_available("fund_news"))
+        self.assertTrue(fetcher.is_available("news_flash"))
+
     @staticmethod
     def _capture(calls, responses):
         def _get(url, params=None, headers=None, timeout=None):

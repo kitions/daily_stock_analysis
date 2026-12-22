@@ -15,6 +15,10 @@ header ``X-api-key``):
 - ``GET /api/a-share/special-data/limit-up-pool`` (limit-up pool & streak ladder)
 - ``GET /api/a-share/special-data/dragon-tiger-list`` (dragon-tiger list)
 - ``GET /api/a-share/financials/indicators`` (five-dimension financial indicators)
+- ``GET /api/news/notice/list`` (A-share company announcements)
+- ``GET /api/news/stock/timeline-list`` (A-share stock timeline news)
+- ``GET /api/fund/news/article-list`` (ETF/fund news articles)
+- ``GET /api/news/flash/list`` (market news flashes)
 
 API keys and raw provider error bodies are never written into logs or exception
 messages. Unsupported markets (HK, US, JP, KR, TW, AU) and indices are rejected
@@ -56,6 +60,11 @@ _HOT_STOCK_LIST_PATH = "/api/a-share/special-data/hot-stock-list"
 _LIMIT_UP_POOL_PATH = "/api/a-share/special-data/limit-up-pool"
 _DRAGON_TIGER_LIST_PATH = "/api/a-share/special-data/dragon-tiger-list"
 _FINANCIAL_INDICATORS_PATH = "/api/a-share/financials/indicators"
+_NOTICE_LIST_PATH = "/api/news/notice/list"
+_STOCK_NEWS_TIMELINE_PATH = "/api/news/stock/timeline-list"
+_FUND_NEWS_LIST_PATH = "/api/fund/news/article-list"
+_NEWS_FLASH_LIST_PATH = "/api/news/flash/list"
+_VALID_FLASH_TAG_IDS = {21103, 34843, 33775, 21111, 21105, 21107}
 _CN_MAIN_INDICES = (
     ("000001.SH", "000001", "上证指数"),
     ("399001.SZ", "399001", "深证成指"),
@@ -1285,3 +1294,142 @@ class HiThinkFetcher(BaseFetcher):
             return None
         data = payload.get("data")
         return data if isinstance(data, dict) else None
+
+    def get_stock_notices(
+        self,
+        stock_code: str,
+        limit: int = 10,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Fetch recent official A-share announcements (``None`` on failure/unsupported)."""
+        try:
+            thscode, _code = self._thscode(stock_code)
+        except DataFetchError:
+            return None
+        if not self.is_available("stock_notices"):
+            return None
+        size = max(1, min(int(limit), _MAX_BATCH_SIZE))
+        try:
+            payload = self._request(
+                _NOTICE_LIST_PATH,
+                {"thscode": thscode, "ctime": "0", "limit": size, "classify": "all"},
+                capability="stock_notices",
+            )
+        except DataFetchError:
+            return None
+        data = payload.get("data") or {}
+        items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            return None
+        rows: List[Dict[str, Any]] = []
+        for row in items[:size]:
+            if not isinstance(row, dict):
+                continue
+            title = str(row.get("title") or "").strip()
+            if not title:
+                continue
+            rows.append(
+                {
+                    "seq": str(row.get("seq") or "").strip(),
+                    "title": title,
+                    "published_date": str(row.get("date") or "").strip() or None,
+                    "url": str(row.get("pc_url") or "").strip(),
+                    "source": "同花顺公告",
+                }
+            )
+        return rows
+
+    def get_stock_news(
+        self,
+        stock_code: str,
+        size: int = 10,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Fetch recent news for an A-share stock or ETF (``None`` on failure/unsupported)."""
+        try:
+            thscode, _code, is_etf = self._target_info(stock_code)
+        except DataFetchError:
+            return None
+        limit = max(1, min(int(size), _MAX_BATCH_SIZE))
+        if is_etf:
+            capability = "fund_news"
+            path = _FUND_NEWS_LIST_PATH
+            params: Dict[str, Any] = {"thscode": thscode, "limit": limit}
+        else:
+            capability = "stock_news"
+            path = _STOCK_NEWS_TIMELINE_PATH
+            params = {"thscode": thscode, "offset": "first", "size": limit}
+        if not self.is_available(capability):
+            return None
+        try:
+            payload = self._request(path, params, capability=capability)
+        except DataFetchError:
+            return None
+        data = payload.get("data") or {}
+        if not isinstance(data, dict):
+            return None
+        # Fund news uses singular `data.item`; stock timeline uses plural `data.items`.
+        items = data.get("item" if is_etf else "items")
+        if not isinstance(items, list):
+            return None
+        rows: List[Dict[str, Any]] = []
+        for row in items[:limit]:
+            if not isinstance(row, dict):
+                continue
+            title = str(row.get("title") or "").strip()
+            if not title:
+                continue
+            url = str(row.get("url" if is_etf else "jump_url") or "").strip()
+            source = str(row.get("source") or "").strip() or "同花顺资讯"
+            summary = str(row.get("summary") or "").strip()
+            published_date = self._ms_to_date(row.get("publish_time_ms"))
+            rows.append(
+                {
+                    "id": str(row.get("id") or "").strip(),
+                    "title": title,
+                    "summary": summary,
+                    "source": source,
+                    "url": url,
+                    "published_date": published_date,
+                }
+            )
+        return rows
+
+    def get_news_flash(
+        self,
+        tag_id: int = 21103,
+        limit: int = 20,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Fetch latest market news flashes for a documented ``tag_id``."""
+        if tag_id not in _VALID_FLASH_TAG_IDS or not self.is_available("news_flash"):
+            return None
+        try:
+            payload = self._request(
+                _NEWS_FLASH_LIST_PATH,
+                {"tag_id": int(tag_id), "seq": "0"},
+                capability="news_flash",
+            )
+        except DataFetchError:
+            return None
+        data = payload.get("data") or {}
+        items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            return None
+        cap = max(1, min(int(limit), _MAX_BATCH_SIZE))
+        rows: List[Dict[str, Any]] = []
+        for row in items[:cap]:
+            if not isinstance(row, dict):
+                continue
+            title = str(row.get("title") or "").strip()
+            if not title:
+                continue
+            rows.append(
+                {
+                    "id": str(row.get("id") or "").strip(),
+                    "seq": str(row.get("seq") or "").strip(),
+                    "title": title,
+                    "summary": str(row.get("summary") or "").strip(),
+                    "url": str(row.get("encoded_url") or "").strip(),
+                    "published_date": self._ms_to_date(row.get("create_time_ms")),
+                    "source": "同花顺快讯",
+                }
+            )
+        return rows

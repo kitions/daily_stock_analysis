@@ -2460,6 +2460,7 @@ class SearchService:
         searxng_base_urls: Optional[List[str]] = None,
         searxng_public_instances_enabled: bool = False,
         searxng_timeout_seconds: Optional[int] = None,
+        hithink_api_key: Optional[str] = None,
         news_max_age_days: int = 3,
         news_strategy_profile: str = "short",
     ):
@@ -2475,9 +2476,11 @@ class SearchService:
             minimax_keys: MiniMax API Key 列表
             searxng_base_urls: SearXNG 实例地址列表（自建无配额兜底）
             searxng_public_instances_enabled: 未配置自建实例时，是否自动使用公共 SearXNG 实例
+            hithink_api_key: 同花顺扶摇 API Key（可选；用于 A 股公告与 A 股/ETF 资讯增强）
             news_max_age_days: 新闻最大时效（天）
             news_strategy_profile: 新闻窗口策略档位（ultra_short/short/medium/long）
         """
+        cleaned_hithink_key = (hithink_api_key or "").strip()
         self._constructor_kwargs: Dict[str, Any] = {
             "bocha_keys": list(bocha_keys or []),
             "tavily_keys": list(tavily_keys or []),
@@ -2488,10 +2491,21 @@ class SearchService:
             "searxng_base_urls": list(searxng_base_urls or []),
             "searxng_public_instances_enabled": bool(searxng_public_instances_enabled),
             "searxng_timeout_seconds": searxng_timeout_seconds,
+            "hithink_api_key": cleaned_hithink_key,
             "news_max_age_days": int(news_max_age_days),
             "news_strategy_profile": news_strategy_profile,
         }
         self._providers: List[BaseSearchProvider] = []
+        self._hithink_fetcher = None
+        if cleaned_hithink_key:
+            try:
+                from data_provider.hithink_fetcher import HiThinkFetcher
+
+                self._hithink_fetcher = HiThinkFetcher(cleaned_hithink_key)
+                logger.info("Configured HiThink structured notices/news integration")
+            except Exception as exc:
+                logger.warning("Failed to initialize HiThink news/notice integration: %s", exc)
+                self._hithink_fetcher = None
         self.news_max_age_days = max(1, news_max_age_days)
         raw_profile = (news_strategy_profile or "short").strip().lower()
         self.news_strategy_profile = normalize_news_strategy_profile(news_strategy_profile)
@@ -2553,7 +2567,7 @@ class SearchService:
             else:
                 logger.info("Enabled SearXNG public instance auto-discovery mode")
 
-        if not self._providers:
+        if not self._providers and self._hithink_fetcher is None:
             logger.warning("No search capability configured; news search will be unavailable")
 
         # In-memory search result cache: {cache_key: (timestamp, SearchResponse)}
@@ -2740,8 +2754,10 @@ class SearchService:
 
     @property
     def is_available(self) -> bool:
-        """检查是否有可用的搜索引擎"""
-        return any(p.is_available for p in self._providers)
+        """检查是否有可用的搜索引擎或同花顺结构化资讯源"""
+        if any(p.is_available for p in self._providers):
+            return True
+        return self._hithink_fetcher is not None and self._hithink_fetcher.is_available()
 
     def _cache_key(self, query: str, max_results: int, days: int) -> str:
         """Build a cache key from query parameters."""
@@ -4638,6 +4654,68 @@ class SearchService:
             error_message="事件搜索失败"
         )
     
+    def _try_hithink_intel(
+        self,
+        *,
+        dim_name: str,
+        query: str,
+        stock_code: str,
+        is_foreign: bool,
+        is_index_etf: bool,
+        max_results: int,
+    ) -> Optional[SearchResponse]:
+        """Fetch structured HiThink notices/news for supported intel dimensions."""
+        if self._hithink_fetcher is None or is_foreign or not stock_code:
+            return None
+        started = time.monotonic()
+        if dim_name == "announcements" and not is_index_etf:
+            rows = self._hithink_fetcher.get_stock_notices(stock_code, limit=max_results)
+            if rows is None:
+                return None
+            results = [
+                SearchResult(
+                    title=row["title"],
+                    snippet=row["title"],
+                    url=row.get("url") or "",
+                    source=row.get("source") or "同花顺公告",
+                    published_date=row.get("published_date"),
+                )
+                for row in rows
+            ]
+            response = SearchResponse(
+                query=query,
+                results=results,
+                provider="HiThinkNotice",
+                success=True,
+                search_time=time.monotonic() - started,
+            )
+            response.mark_retrieved()
+            return response
+        if dim_name == "latest_news":
+            rows = self._hithink_fetcher.get_stock_news(stock_code, size=max_results)
+            if rows is None:
+                return None
+            results = [
+                SearchResult(
+                    title=row["title"],
+                    snippet=row.get("summary") or row["title"],
+                    url=row.get("url") or "",
+                    source=row.get("source") or "同花顺资讯",
+                    published_date=row.get("published_date"),
+                )
+                for row in rows
+            ]
+            response = SearchResponse(
+                query=query,
+                results=results,
+                provider="HiThinkNews",
+                success=True,
+                search_time=time.monotonic() - started,
+            )
+            response.mark_retrieved()
+            return response
+        return None
+
     def search_comprehensive_intel(
         self,
         stock_code: str,
@@ -4805,63 +4883,106 @@ class SearchService:
                 break
             raise_if_stock_cancelled()
             
-            # 选择搜索引擎（轮流使用）
-            available_providers = [p for p in self._providers if p.is_available]
-            if not available_providers:
-                break
-            
-            provider = available_providers[provider_index % len(available_providers)]
-            provider_index += 1
-            
-            request_days = (
-                self.ANALYTICAL_INTEL_LOOKBACK_DAYS
-                if dim['name'] in self.ANALYTICAL_INTEL_DIMENSIONS
-                else search_days
+            # Prefer HiThink structured official notices / stock news for mainland targets.
+            hithink_response = self._try_hithink_intel(
+                dim_name=dim['name'],
+                query=dim['query'],
+                stock_code=stock_code,
+                is_foreign=is_foreign,
+                is_index_etf=is_index_etf,
+                max_results=provider_max_results,
             )
+            provider_name_for_log = ""
+            response: Optional[SearchResponse] = None
+            if hithink_response is not None:
+                if dim['strict_freshness']:
+                    hithink_filtered = self._filter_news_response(
+                        hithink_response,
+                        search_days=search_days,
+                        max_results=provider_max_results,
+                        deduplicate=False,
+                        log_scope=f"{stock_code}:{hithink_response.provider}:{dim['name']}",
+                    )
+                else:
+                    hithink_filtered = self._normalize_and_limit_response(
+                        hithink_response,
+                        max_results=provider_max_results,
+                        deduplicate=False,
+                    )
+                # Keep official announcements even when empty (0 notices in window != blind spot).
+                # For latest_news, fall back to web search if HiThink had no in-window items.
+                if dim['name'] == 'announcements' or hithink_filtered.results:
+                    response = hithink_response
+                    filtered_response = hithink_filtered
+                    provider_name_for_log = hithink_response.provider
 
-            logger.info(
-                "[IntelSearch] %s: using %s, request window: last %s day(s)",
-                dim['desc'],
-                provider.name,
-                request_days,
-            )
+            if response is None:
+                # 选择搜索引擎（轮流使用）
+                available_providers = [p for p in self._providers if p.is_available]
+                if not available_providers:
+                    break
 
-            if isinstance(provider, TavilySearchProvider) and dim.get('tavily_topic'):
-                response = provider.search(
-                    dim['query'],
-                    max_results=provider_max_results,
-                    days=request_days,
-                    topic=dim['tavily_topic'],
+                provider = available_providers[provider_index % len(available_providers)]
+                provider_index += 1
+                provider_name_for_log = provider.name
+
+                request_days = (
+                    self.ANALYTICAL_INTEL_LOOKBACK_DAYS
+                    if dim['name'] in self.ANALYTICAL_INTEL_DIMENSIONS
+                    else search_days
                 )
+
+                logger.info(
+                    "[IntelSearch] %s: using %s, request window: last %s day(s)",
+                    dim['desc'],
+                    provider.name,
+                    request_days,
+                )
+
+                if isinstance(provider, TavilySearchProvider) and dim.get('tavily_topic'):
+                    response = provider.search(
+                        dim['query'],
+                        max_results=provider_max_results,
+                        days=request_days,
+                        topic=dim['tavily_topic'],
+                    )
+                else:
+                    response = provider.search(
+                        dim['query'],
+                        max_results=provider_max_results,
+                        days=request_days,
+                    )
+                raise_if_stock_cancelled()
+                if dim['strict_freshness']:
+                    filtered_response = self._filter_news_response(
+                        response,
+                        search_days=search_days,
+                        max_results=provider_max_results,
+                        deduplicate=False,
+                        log_scope=f"{stock_code}:{provider.name}:{dim['name']}",
+                    )
+                elif dim['name'] in self.ANALYTICAL_INTEL_DIMENSIONS:
+                    filtered_response = self._filter_news_response(
+                        response,
+                        search_days=self.ANALYTICAL_INTEL_LOOKBACK_DAYS,
+                        max_results=provider_max_results,
+                        keep_unknown=True,
+                        deduplicate=False,
+                        log_scope=f"{stock_code}:{provider.name}:{dim['name']}",
+                    )
+                else:
+                    filtered_response = self._normalize_and_limit_response(
+                        response,
+                        max_results=provider_max_results,
+                        deduplicate=False,
+                    )
             else:
-                response = provider.search(
-                    dim['query'],
-                    max_results=provider_max_results,
-                    days=request_days,
-                )
-            raise_if_stock_cancelled()
-            if dim['strict_freshness']:
-                filtered_response = self._filter_news_response(
-                    response,
-                    search_days=search_days,
-                    max_results=provider_max_results,
-                    deduplicate=False,
-                    log_scope=f"{stock_code}:{provider.name}:{dim['name']}",
-                )
-            elif dim['name'] in self.ANALYTICAL_INTEL_DIMENSIONS:
-                filtered_response = self._filter_news_response(
-                    response,
-                    search_days=self.ANALYTICAL_INTEL_LOOKBACK_DAYS,
-                    max_results=provider_max_results,
-                    keep_unknown=True,
-                    deduplicate=False,
-                    log_scope=f"{stock_code}:{provider.name}:{dim['name']}",
-                )
-            else:
-                filtered_response = self._normalize_and_limit_response(
-                    response,
-                    max_results=provider_max_results,
-                    deduplicate=False,
+                logger.info(
+                    "[IntelSearch] %s: using %s (structured), raw=%s, in_window=%s",
+                    dim['desc'],
+                    provider_name_for_log,
+                    len(response.results),
+                    len(filtered_response.results),
                 )
             filtered_response = self._rank_news_response(
                 filtered_response,
@@ -4869,11 +4990,11 @@ class SearchService:
                 stock_name=stock_name,
                 prefer_chinese=self._should_prefer_chinese_news(stock_code, stock_name),
                 max_results=len(filtered_response.results),
-                log_scope=f"{stock_code}:{provider.name}:{dim['name']}:rank",
+                log_scope=f"{stock_code}:{provider_name_for_log}:{dim['name']}:rank",
             )
             filtered_response = self._filter_ranked_news_for_context(
                 filtered_response,
-                log_scope=f"{stock_code}:{provider.name}:{dim['name']}:admission",
+                log_scope=f"{stock_code}:{provider_name_for_log}:{dim['name']}:admission",
             )
             filtered_response = self._deduplicate_news_response(
                 filtered_response,
@@ -5211,6 +5332,7 @@ def get_search_service() -> SearchService:
                     searxng_base_urls=config.searxng_base_urls,
                     searxng_public_instances_enabled=config.searxng_public_instances_enabled,
                     searxng_timeout_seconds=getattr(config, "searxng_timeout_seconds", None),
+                    hithink_api_key=getattr(config, "hithink_finance_api_key", None),
                     news_max_age_days=config.news_max_age_days,
                     news_strategy_profile=getattr(config, "news_strategy_profile", "short"),
                 )
