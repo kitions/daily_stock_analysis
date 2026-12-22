@@ -1,22 +1,30 @@
 # -*- coding: utf-8 -*-
-"""Optional HiThink daily bars for ordinary A-share stocks.
+"""Optional HiThink Finance (fuyao) data provider for A-share stocks and ETFs.
 
-The only endpoint used here is ``GET /api/a-share/prices/historical``
-(base ``https://fuyao.aicubes.cn``, header ``X-api-key``). Adjustment is
-fixed to ``none``. The source is not registered unless an API key is
-configured, and it does not serve indices, ETFs, realtime quotes, or
-fundamentals. The key is never written into logs or exception text.
+Supported documented REST endpoints (base ``https://fuyao.aicubes.cn``,
+header ``X-api-key``):
+- ``GET /api/a-share/prices/historical`` (unadjusted A-share daily K-lines)
+- ``GET /api/a-share/prices/snapshot`` (A-share realtime quote snapshot, batch)
+- ``GET /api/a-share/valuations/snapshot`` (A-share PE/PB/name enrichment, batch)
+- ``GET /api/fund/market/historical`` (forward-adjusted ETF daily K-lines)
+- ``GET /api/fund/market/snapshot`` (ETF realtime quote snapshot, batch)
+- ``GET /api/meta/tickers/search`` (stock/ETF display name lookup)
+
+API keys and raw provider error bodies are never written into logs or exception
+messages. Unsupported markets (HK, US, JP, KR, TW, AU) and indices are rejected
+before any HTTP request is issued.
 """
 
 from __future__ import annotations
 
+from copy import deepcopy
 import logging
 import math
 import re
 import time
 from datetime import datetime, timedelta, timezone
 from threading import RLock
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -25,22 +33,33 @@ import requests
 from src.services.stock_list_parser import ParseStatus, parse_analysis_target
 
 from .base import STANDARD_COLUMNS, BaseFetcher, DataFetchError, UnsupportedTargetError, _is_etf_code
-from .realtime_types import safe_float
+from .realtime_types import RealtimeSource, UnifiedRealtimeQuote, safe_float, safe_int
 
 logger = logging.getLogger(__name__)
 
 _BASE_URL = "https://fuyao.aicubes.cn"
 _HISTORICAL_PATH = "/api/a-share/prices/historical"
+_SNAPSHOT_PATH = "/api/a-share/prices/snapshot"
+_VALUATION_PATH = "/api/a-share/valuations/snapshot"
+_ETF_HISTORICAL_PATH = "/api/fund/market/historical"
+_ETF_SNAPSHOT_PATH = "/api/fund/market/snapshot"
+_TICKER_SEARCH_PATH = "/api/meta/tickers/search"
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
-# Stay under the documented 10-year window, including the end-of-day timestamp.
+# Stay under the documented 10-year A-share window and 5-year ETF window,
+# including the end-of-day timestamp.
 _MAX_WINDOW_DAYS = 3600
+_MAX_ETF_WINDOW_DAYS = 1800
+_MAX_BATCH_SIZE = 100
+_QUOTE_CACHE_TTL_SECONDS = 30.0
 _AUTH_CODES = {2001}
 _CAPABILITY_DENIED_CODE = 2003
 _PERMISSION_CODE = 2004
 _RATE_LIMIT_CODE = 4001
 _SERVER_CODES = {5001, 5002, 5003}
 _COOLDOWN_SECONDS = 60.0
+_DAILY_LIMIT_COOLDOWN_SECONDS = 3600.0
 _ADJUSTMENT = "none"
+_ETF_ADJUSTMENT = "forward"
 
 
 class HiThinkRequestError(DataFetchError):
@@ -53,30 +72,40 @@ class HiThinkRequestError(DataFetchError):
         code: Optional[int] = None,
         permission: bool = False,
         rate_limited: bool = False,
+        daily_limited: bool = False,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.permission = permission
         self.rate_limited = rate_limited
+        self.daily_limited = daily_limited
 
 
 class HiThinkFetcher(BaseFetcher):
-    """Last-resort unadjusted daily bars for ordinary A-share stocks."""
+    """Optional HiThink provider for A-share/ETF daily bars, quotes, and names."""
 
     name = "HiThinkFetcher"
     priority = 100
 
-    def __init__(self, api_key: Optional[str] = None, *, retry_backoff: float = 0.2) -> None:
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        priority: int = 100,
+        *,
+        retry_backoff: float = 0.2,
+    ) -> None:
         self.api_key = (api_key or "").strip()
-        self.priority = 100
+        self.priority = max(0, int(priority))
         self.kline_adjust = _ADJUSTMENT
         self.timeout = 15.0
         self.retry_backoff = max(0.0, float(retry_backoff))
         self._lock = RLock()
         self._cooldown_until = 0.0
-        self._daily_disabled_until = 0.0
+        self._capability_disabled_until: Dict[str, float] = {}
         self._daily_cache: Dict[Tuple[str, str], pd.DataFrame] = {}
         self._daily_coverage: Dict[Tuple[str, str], List[Tuple[str, str]]] = {}
+        self._quote_cache: Dict[str, Tuple[float, UnifiedRealtimeQuote]] = {}
+        self._names: Dict[str, str] = {}
         self._last_error = ""
         self._successful = False
 
@@ -87,8 +116,10 @@ class HiThinkFetcher(BaseFetcher):
         with self._lock:
             if now < self._cooldown_until:
                 return False
-            if capability == "daily_data" and now < self._daily_disabled_until:
-                return False
+            if capability:
+                disabled_until = self._capability_disabled_until.get(capability, 0.0)
+                if now < disabled_until:
+                    return False
         return True
 
     def _remember_error(
@@ -96,45 +127,76 @@ class HiThinkFetcher(BaseFetcher):
         message: str,
         *,
         cooldown: bool = False,
-        daily_only: bool = False,
+        cooldown_seconds: float = _COOLDOWN_SECONDS,
+        capability: Optional[str] = None,
     ) -> None:
         with self._lock:
             self._last_error = message
-            deadline = time.monotonic() + _COOLDOWN_SECONDS
+            deadline = time.monotonic() + cooldown_seconds
             if cooldown:
-                self._cooldown_until = deadline
-            if daily_only:
-                self._daily_disabled_until = deadline
+                self._cooldown_until = max(self._cooldown_until, deadline)
+            if capability:
+                previous = self._capability_disabled_until.get(capability, 0.0)
+                self._capability_disabled_until[capability] = max(previous, deadline)
 
     def _mark_success(self) -> None:
         with self._lock:
             self._successful = True
             self._last_error = ""
 
-    def _thscode(self, stock_code: str) -> Tuple[str, str]:
-        """Map a project stock code to a documented ``thscode``.
+    def _target_info(self, stock_code: str) -> Tuple[str, str, bool]:
+        """Resolve a project code to ``(thscode, pure_code, is_etf)``.
 
-        Exchange comes from the existing analysis-target parser. ETF, index,
-        and non-A-share identities are rejected instead of being sent upstream.
+        Exchange comes from the existing analysis-target parser. Indices and
+        non-mainland targets are rejected before any HTTP request is issued.
         """
         target = parse_analysis_target(stock_code)
         if target.asset_type != ParseStatus.STOCK:
-            raise UnsupportedTargetError("HiThink prices API supports A-share stocks only")
+            raise UnsupportedTargetError("HiThink API supports A-share stocks and ETFs only")
         if target.exchange not in {"SH", "SZ", "BJ"}:
-            raise UnsupportedTargetError("HiThink prices API supports SH, SZ, and BJ stocks only")
+            raise UnsupportedTargetError("HiThink API supports SH, SZ, and BJ targets only")
         code = target.normalized_code
         if not re.fullmatch(r"\d{6}", code):
-            raise UnsupportedTargetError("HiThink prices API supports 6-digit A-share codes only")
-        if _is_etf_code(code):
-            raise UnsupportedTargetError("HiThink prices API does not document ETF coverage")
-        return f"{code}.{target.exchange}", code
+            raise UnsupportedTargetError("HiThink API supports 6-digit A-share codes only")
+        is_etf = _is_etf_code(code)
+        if is_etf and target.exchange not in {"SH", "SZ"}:
+            raise UnsupportedTargetError("HiThink ETF API supports SH and SZ ETFs only")
+        return f"{code}.{target.exchange}", code, is_etf
 
-    def _request(self, path: str, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Send one historical request. Permission failures cool daily bars only."""
+    def _thscode(self, stock_code: str) -> Tuple[str, str]:
+        """Resolve an ordinary A-share stock code to ``(thscode, pure_code)``."""
+        thscode, code, is_etf = self._target_info(stock_code)
+        if is_etf:
+            raise UnsupportedTargetError("HiThink A-share stock endpoint does not accept ETFs")
+        return thscode, code
+
+    @staticmethod
+    def _is_daily_limited_payload(payload: Any) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        message = payload.get("message")
+        return isinstance(message, str) and "daily_limited" in message.lower()
+
+    @staticmethod
+    def _is_daily_limited_response(response: Any) -> bool:
+        try:
+            payload = response.json()
+        except (ValueError, TypeError, AttributeError):
+            return False
+        return HiThinkFetcher._is_daily_limited_payload(payload)
+
+    def _request(
+        self,
+        path: str,
+        params: Dict[str, Any],
+        *,
+        capability: str = "daily_data",
+    ) -> Dict[str, Any]:
+        """Send one REST request. Permission failures cool only ``capability``."""
         if not self.api_key:
             raise DataFetchError("HiThink API key is not configured")
-        if not self.is_available("daily_data"):
-            raise DataFetchError("HiThink is cooling down after an authentication or rate-limit failure")
+        if not self.is_available(capability):
+            raise DataFetchError("HiThink is cooling down after an authentication, permission, or rate-limit failure")
 
         url = f"{_BASE_URL}{path}"
         headers = {"X-api-key": self.api_key, "Accept": "application/json"}
@@ -155,6 +217,19 @@ class HiThinkFetcher(BaseFetcher):
 
             if response.status_code != 200:
                 if response.status_code == 429:
+                    if self._is_daily_limited_response(response):
+                        last_error = HiThinkRequestError(
+                            "HiThink daily quota limit reached",
+                            code=_RATE_LIMIT_CODE,
+                            rate_limited=True,
+                            daily_limited=True,
+                        )
+                        self._remember_error(
+                            str(last_error),
+                            cooldown=True,
+                            cooldown_seconds=_DAILY_LIMIT_COOLDOWN_SECONDS,
+                        )
+                        raise last_error
                     last_error = HiThinkRequestError("HiThink rate limit", code=429, rate_limited=True)
                     if attempt < 2:
                         self._sleep_before_retry(attempt)
@@ -190,7 +265,15 @@ class HiThinkFetcher(BaseFetcher):
                 code,
                 request_id,
             )
-            error = self._error_from_code(code)
+            daily_limited = code == _RATE_LIMIT_CODE and self._is_daily_limited_payload(payload)
+            error = self._error_from_code(code, daily_limited=daily_limited)
+            if error.daily_limited:
+                self._remember_error(
+                    str(error),
+                    cooldown=True,
+                    cooldown_seconds=_DAILY_LIMIT_COOLDOWN_SECONDS,
+                )
+                raise error
             if error.code == _RATE_LIMIT_CODE:
                 last_error = error
                 if attempt < 2:
@@ -205,7 +288,7 @@ class HiThinkFetcher(BaseFetcher):
             if error.code in _AUTH_CODES:
                 self._remember_error(str(error), cooldown=True)
             elif error.permission:
-                self._remember_error(str(error), daily_only=True)
+                self._remember_error(str(error), capability=capability)
             else:
                 self._remember_error(str(error))
             raise error
@@ -214,7 +297,10 @@ class HiThinkFetcher(BaseFetcher):
             if isinstance(last_error, HiThinkRequestError) and (
                 last_error.code == _RATE_LIMIT_CODE or last_error.rate_limited
             ):
-                self._remember_error(str(last_error), cooldown=True)
+                cooldown_seconds = (
+                    _DAILY_LIMIT_COOLDOWN_SECONDS if last_error.daily_limited else _COOLDOWN_SECONDS
+                )
+                self._remember_error(str(last_error), cooldown=True, cooldown_seconds=cooldown_seconds)
             raise last_error
         raise HiThinkRequestError("HiThink request failed")
 
@@ -224,7 +310,7 @@ class HiThinkFetcher(BaseFetcher):
         time.sleep(self.retry_backoff * (2 ** attempt))
 
     @staticmethod
-    def _error_from_code(code: Any) -> HiThinkRequestError:
+    def _error_from_code(code: Any, *, daily_limited: bool = False) -> HiThinkRequestError:
         if code in _AUTH_CODES:
             return HiThinkRequestError("HiThink authentication failed", code=int(code))
         if code in {_CAPABILITY_DENIED_CODE, _PERMISSION_CODE}:
@@ -234,6 +320,13 @@ class HiThinkFetcher(BaseFetcher):
                 permission=True,
             )
         if code == _RATE_LIMIT_CODE:
+            if daily_limited:
+                return HiThinkRequestError(
+                    "HiThink daily quota limit reached",
+                    code=int(code),
+                    rate_limited=True,
+                    daily_limited=True,
+                )
             return HiThinkRequestError("HiThink rate limit", code=int(code), rate_limited=True)
         if code in _SERVER_CODES:
             return HiThinkRequestError("HiThink upstream error", code=int(code))
@@ -249,6 +342,13 @@ class HiThinkFetcher(BaseFetcher):
         )
 
     @staticmethod
+    def _finite_float(value: Any) -> Optional[float]:
+        number = safe_float(value)
+        if number is None or not math.isfinite(number):
+            return None
+        return number
+
+    @staticmethod
     def _date_to_ms(date_str: str, *, end_of_day: bool = False) -> int:
         moment = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=_SHANGHAI)
         if end_of_day:
@@ -257,14 +357,25 @@ class HiThinkFetcher(BaseFetcher):
 
     @staticmethod
     def _ms_to_date(value: Any) -> Optional[str]:
-        number = safe_float(value)
+        number = HiThinkFetcher._finite_float(value)
         if number is None:
             return None
         moment = datetime.fromtimestamp(number / 1000, tz=timezone.utc).astimezone(_SHANGHAI)
         return moment.strftime("%Y-%m-%d")
 
     @staticmethod
-    def _windows(start_date: str, end_date: str) -> List[Tuple[str, str]]:
+    def _ms_to_iso(value: Any) -> Optional[str]:
+        number = HiThinkFetcher._finite_float(value)
+        if number is None or number <= 0:
+            return None
+        try:
+            moment = datetime.fromtimestamp(number / 1000, tz=timezone.utc).astimezone(_SHANGHAI)
+            return moment.isoformat()
+        except (OSError, OverflowError, ValueError):
+            return None
+
+    @staticmethod
+    def _windows(start_date: str, end_date: str, *, max_days: int = _MAX_WINDOW_DAYS) -> List[Tuple[str, str]]:
         start = datetime.strptime(start_date, "%Y-%m-%d")
         end = datetime.strptime(end_date, "%Y-%m-%d")
         if end < start:
@@ -272,13 +383,13 @@ class HiThinkFetcher(BaseFetcher):
         windows: List[Tuple[str, str]] = []
         cursor = start
         while cursor <= end:
-            chunk_end = min(end, cursor + timedelta(days=_MAX_WINDOW_DAYS))
+            chunk_end = min(end, cursor + timedelta(days=max_days))
             windows.append((cursor.strftime("%Y-%m-%d"), chunk_end.strftime("%Y-%m-%d")))
             cursor = chunk_end + timedelta(days=1)
         return windows
 
-    def _cache_key(self, thscode: str) -> Tuple[str, str]:
-        return thscode, self.kline_adjust
+    def _cache_key(self, thscode: str, *, is_etf: bool = False) -> Tuple[str, str]:
+        return thscode, (_ETF_ADJUSTMENT if is_etf else self.kline_adjust)
 
     @staticmethod
     def _next_day(date_str: str) -> str:
@@ -382,11 +493,7 @@ class HiThinkFetcher(BaseFetcher):
 
     @classmethod
     def _sessions_continue(cls, previous: str, current: str) -> bool:
-        """Join the next session only when no weekday is missing.
-
-        A three-day calendar gap is a weekend only from Friday to Monday.
-        Tuesday to Friday is the same distance and skips two trading days.
-        """
+        """Join the next session only when no weekday is missing."""
         prev = datetime.strptime(previous, "%Y-%m-%d")
         nxt = datetime.strptime(current, "%Y-%m-%d")
         gap = (nxt - prev).days
@@ -443,11 +550,7 @@ class HiThinkFetcher(BaseFetcher):
         return [pd.Timestamp(session).strftime("%Y-%m-%d") for session in sessions]
 
     def _omits_trading_day(self, dates: List[str], start_date: str, end_date: str) -> bool:
-        """True when a CN session inside the request is absent from the response.
-
-        A statutory closure is not a gap. Without a calendar, a weekday that is
-        not a Friday-to-Monday weekend is treated as missing.
-        """
+        """True when a CN session inside the request is absent from the response."""
         if not dates or end_date < start_date:
             return False
         sessions = self._cn_sessions(start_date, end_date)
@@ -456,7 +559,15 @@ class HiThinkFetcher(BaseFetcher):
         returned = set(dates)
         return any(session not in returned for session in sessions)
 
-    def _store_daily(self, thscode: str, start_date: str, end_date: str, frame: pd.DataFrame) -> bool:
+    def _store_daily(
+        self,
+        thscode: str,
+        start_date: str,
+        end_date: str,
+        frame: pd.DataFrame,
+        *,
+        is_etf: bool = False,
+    ) -> bool:
         incoming = self._usable_daily_frame(frame)
         dates = self._usable_daily_dates(incoming)
         if not dates or end_date < start_date:
@@ -464,7 +575,7 @@ class HiThinkFetcher(BaseFetcher):
         covers = self._covers_requested_window(dates, start_date, end_date)
         covered = [(start_date, end_date)] if covers else self._session_spans(dates)
         with self._lock:
-            key = self._cache_key(thscode)
+            key = self._cache_key(thscode, is_etf=is_etf)
             current = self._daily_cache.get(key)
             if current is None or current.empty:
                 stored = incoming
@@ -481,9 +592,16 @@ class HiThinkFetcher(BaseFetcher):
             self._daily_coverage[key] = ranges
             return True
 
-    def _load_daily(self, thscode: str, start_date: str, end_date: str) -> Optional[pd.DataFrame]:
+    def _load_daily(
+        self,
+        thscode: str,
+        start_date: str,
+        end_date: str,
+        *,
+        is_etf: bool = False,
+    ) -> Optional[pd.DataFrame]:
         with self._lock:
-            key = self._cache_key(thscode)
+            key = self._cache_key(thscode, is_etf=is_etf)
             if not self._range_covered(self._daily_coverage.get(key, []), start_date, end_date):
                 return None
             cached = self._daily_cache.get(key)
@@ -511,32 +629,44 @@ class HiThinkFetcher(BaseFetcher):
         frame["thscode"] = thscode
         return frame
 
-    def _fetch_historical_window(self, thscode: str, start_date: str, end_date: str) -> pd.DataFrame:
-        payload = self._request(
-            _HISTORICAL_PATH,
-            {
-                "thscode": thscode,
-                "interval": "1d",
-                "start": self._date_to_ms(start_date),
-                "end": self._date_to_ms(end_date, end_of_day=True),
-                "adjust": self.kline_adjust,
-            },
-        )
+    def _fetch_historical_window(
+        self,
+        thscode: str,
+        start_date: str,
+        end_date: str,
+        *,
+        is_etf: bool = False,
+    ) -> pd.DataFrame:
+        params: Dict[str, Any] = {
+            "thscode": thscode,
+            "interval": "1d",
+            "start": self._date_to_ms(start_date),
+            "end": self._date_to_ms(end_date, end_of_day=True),
+        }
+        if is_etf:
+            path = _ETF_HISTORICAL_PATH
+            capability = "etf_daily"
+        else:
+            path = _HISTORICAL_PATH
+            params["adjust"] = self.kline_adjust
+            capability = "daily_data"
+        payload = self._request(path, params, capability=capability)
         data = payload.get("data") or {}
         if not isinstance(data, dict):
             raise HiThinkRequestError("HiThink historical response data is invalid")
         return self._bars_frame(data.get("item"), thscode=thscode)
 
     def _fetch_raw_data(self, stock_code: str, start_date: str, end_date: str) -> pd.DataFrame:
-        thscode, _code = self._thscode(stock_code)
-        cached = self._load_daily(thscode, start_date, end_date)
+        thscode, _code, is_etf = self._target_info(stock_code)
+        cached = self._load_daily(thscode, start_date, end_date, is_etf=is_etf)
         if cached is not None:
             return cached
+        max_days = _MAX_ETF_WINDOW_DAYS if is_etf else _MAX_WINDOW_DAYS
         frames: List[pd.DataFrame] = []
-        for window_start, window_end in self._windows(start_date, end_date):
-            window = self._fetch_historical_window(thscode, window_start, window_end)
+        for window_start, window_end in self._windows(start_date, end_date, max_days=max_days):
+            window = self._fetch_historical_window(thscode, window_start, window_end, is_etf=is_etf)
             frames.append(window)
-            self._store_daily(thscode, window_start, window_end, window)
+            self._store_daily(thscode, window_start, window_end, window, is_etf=is_etf)
         frame = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
         dates = self._usable_daily_dates(frame)
         if self._omits_trading_day(dates, start_date, end_date):
@@ -544,9 +674,12 @@ class HiThinkFetcher(BaseFetcher):
         return frame
 
     def _normalize_data(self, df: pd.DataFrame, stock_code: str) -> pd.DataFrame:
-        _thscode, code = self._thscode(stock_code)
+        _thscode, code, is_etf = self._target_info(stock_code)
+        adjustment = _ETF_ADJUSTMENT if is_etf else self.kline_adjust
         if df.empty:
-            return pd.DataFrame(columns=["code", *STANDARD_COLUMNS])
+            empty = pd.DataFrame(columns=["code", *STANDARD_COLUMNS])
+            empty.attrs["price_adjustment"] = adjustment
+            return empty
         result = pd.DataFrame(
             {
                 "date": df["date"],
@@ -575,5 +708,263 @@ class HiThinkFetcher(BaseFetcher):
         result["pct_chg"] = ((result["close"] / previous.where(previous > 0)) - 1) * 100
         result["code"] = code
         result = result[["code", *STANDARD_COLUMNS]].reset_index(drop=True)
-        result.attrs["price_adjustment"] = self.kline_adjust
+        result.attrs["price_adjustment"] = adjustment
         return result
+
+    def _load_stock_valuations(self, thscodes: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+        """Best-effort batch valuation enrichment for A-share stocks."""
+        if not thscodes or not self.is_available("valuation"):
+            return {}
+        try:
+            payload = self._request(
+                _VALUATION_PATH,
+                {"thscodes": ",".join(thscodes)},
+                capability="valuation",
+            )
+        except DataFetchError:
+            return {}
+        data = payload.get("data") or {}
+        items = data.get("item") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            return {}
+        valuations: Dict[str, Dict[str, Any]] = {}
+        new_names: Dict[str, str] = {}
+        for row in items:
+            if not isinstance(row, dict):
+                continue
+            row_thscode = str(row.get("thscode") or "").strip().upper()
+            if not row_thscode:
+                continue
+            valuations[row_thscode] = row
+            ticker = str(row.get("ticker") or row_thscode.split(".", 1)[0]).strip()
+            name = str(row.get("name") or "").strip()
+            if ticker and name:
+                new_names[ticker] = name
+        if new_names:
+            with self._lock:
+                self._names.update(new_names)
+        return valuations
+
+    def _quote_from_stock_row(
+        self,
+        row: Dict[str, Any],
+        *,
+        provider_timestamp: Optional[str],
+        valuation: Optional[Dict[str, Any]] = None,
+    ) -> UnifiedRealtimeQuote:
+        price = self._finite_float(row.get("last_price"))
+        if price is None or price <= 0:
+            raise DataFetchError("HiThink stock quote missing valid price")
+        row_thscode = str(row.get("thscode") or "").strip().upper()
+        code = str(row.get("ticker") or row_thscode.split(".", 1)[0]).strip()
+        if not code:
+            raise DataFetchError("HiThink stock quote missing ticker")
+        with self._lock:
+            cached_name = self._names.get(code, "")
+        name = ""
+        pe_ratio: Optional[float] = None
+        pb_ratio: Optional[float] = None
+        if isinstance(valuation, dict):
+            name = str(valuation.get("name") or "").strip()
+            pe_ratio = self._finite_float(valuation.get("pe_ttm"))
+            pb_ratio = self._finite_float(valuation.get("pb_mrq"))
+        volume_num = self._finite_float(row.get("volume"))
+        volume = safe_int(volume_num) if volume_num is not None and volume_num >= 0 else None
+        return UnifiedRealtimeQuote(
+            code=code,
+            name=name or cached_name,
+            source=RealtimeSource.HITHINK,
+            quote_type="EQUITY",
+            price=price,
+            change_amount=self._finite_float(row.get("price_change")),
+            change_pct=self._finite_float(row.get("price_change_ratio_pct")),
+            open_price=self._finite_float(row.get("open_price")),
+            high=self._finite_float(row.get("high_price")),
+            low=self._finite_float(row.get("low_price")),
+            pre_close=self._finite_float(row.get("prev_price")),
+            volume=volume,
+            amount=self._finite_float(row.get("turnover")),
+            pe_ratio=pe_ratio,
+            pb_ratio=pb_ratio,
+            provider_timestamp=provider_timestamp,
+        )
+
+    def _quote_from_etf_row(
+        self,
+        row: Dict[str, Any],
+        *,
+        provider_timestamp: Optional[str],
+    ) -> UnifiedRealtimeQuote:
+        price = self._finite_float(row.get("last_price"))
+        if price is None or price <= 0:
+            raise DataFetchError("HiThink ETF quote missing valid price")
+        row_thscode = str(row.get("thscode") or "").strip().upper()
+        code = str(row.get("ticker") or row_thscode.split(".", 1)[0]).strip()
+        if not code:
+            raise DataFetchError("HiThink ETF quote missing ticker")
+        with self._lock:
+            cached_name = self._names.get(code, "")
+        volume_num = self._finite_float(row.get("volume"))
+        volume = safe_int(volume_num) if volume_num is not None and volume_num >= 0 else None
+        return UnifiedRealtimeQuote(
+            code=code,
+            name=cached_name,
+            source=RealtimeSource.HITHINK,
+            quote_type="ETF",
+            price=price,
+            change_amount=self._finite_float(row.get("price_change")),
+            change_pct=self._finite_float(row.get("price_change_ratio_pct")),
+            amplitude=self._finite_float(row.get("price_amplitude_ratio_pct")),
+            turnover_rate=self._finite_float(row.get("turnover_ratio_pct")),
+            open_price=self._finite_float(row.get("open_price")),
+            high=self._finite_float(row.get("high_price")),
+            low=self._finite_float(row.get("low_price")),
+            pre_close=self._finite_float(row.get("prev_price")),
+            volume=volume,
+            amount=self._finite_float(row.get("turnover")),
+            provider_timestamp=provider_timestamp,
+        )
+
+    def _load_stock_quotes(self, thscodes: Sequence[str]) -> Dict[str, UnifiedRealtimeQuote]:
+        if not thscodes:
+            return {}
+        payload = self._request(
+            _SNAPSHOT_PATH,
+            {"thscodes": ",".join(thscodes)},
+            capability="realtime_quote",
+        )
+        data = payload.get("data") or {}
+        if not isinstance(data, dict):
+            raise HiThinkRequestError("HiThink snapshot response data is invalid")
+        items = data.get("item")
+        if items is None:
+            return {}
+        if not isinstance(items, list):
+            raise HiThinkRequestError("HiThink snapshot response has an invalid item list")
+        provider_timestamp = self._ms_to_iso(data.get("timestamp"))
+        requested = {item.upper() for item in thscodes}
+        valuations = self._load_stock_valuations(thscodes)
+        quotes: Dict[str, UnifiedRealtimeQuote] = {}
+        for row in items:
+            if not isinstance(row, dict):
+                continue
+            row_thscode = str(row.get("thscode") or "").strip().upper()
+            if row_thscode not in requested:
+                continue
+            try:
+                quote = self._quote_from_stock_row(
+                    row,
+                    provider_timestamp=provider_timestamp,
+                    valuation=valuations.get(row_thscode),
+                )
+            except DataFetchError:
+                continue
+            quotes[quote.code] = quote
+        now = time.monotonic()
+        with self._lock:
+            self._quote_cache.update({code: (now, quote) for code, quote in quotes.items()})
+        return quotes
+
+    def _load_etf_quotes(self, thscodes: Sequence[str]) -> Dict[str, UnifiedRealtimeQuote]:
+        if not thscodes:
+            return {}
+        # NOTE: /api/fund/market/snapshot expects singular query param `thscode`.
+        payload = self._request(
+            _ETF_SNAPSHOT_PATH,
+            {"thscode": ",".join(thscodes)},
+            capability="realtime_quote",
+        )
+        data = payload.get("data") or {}
+        if not isinstance(data, dict):
+            raise HiThinkRequestError("HiThink ETF snapshot response data is invalid")
+        items = data.get("item")
+        if items is None:
+            return {}
+        if not isinstance(items, list):
+            raise HiThinkRequestError("HiThink ETF snapshot response has an invalid item list")
+        provider_timestamp = self._ms_to_iso(data.get("timestamp"))
+        requested = {item.upper() for item in thscodes}
+        quotes: Dict[str, UnifiedRealtimeQuote] = {}
+        for row in items:
+            if not isinstance(row, dict):
+                continue
+            row_thscode = str(row.get("thscode") or "").strip().upper()
+            if row_thscode not in requested:
+                continue
+            try:
+                quote = self._quote_from_etf_row(row, provider_timestamp=provider_timestamp)
+            except DataFetchError:
+                continue
+            quotes[quote.code] = quote
+        now = time.monotonic()
+        with self._lock:
+            self._quote_cache.update({code: (now, quote) for code, quote in quotes.items()})
+        return quotes
+
+    def get_realtime_quote(self, stock_code: str) -> UnifiedRealtimeQuote:
+        thscode, code, is_etf = self._target_info(stock_code)
+        with self._lock:
+            cached = self._quote_cache.get(code)
+            if cached and time.monotonic() - cached[0] < _QUOTE_CACHE_TTL_SECONDS:
+                return deepcopy(cached[1])
+        loader = self._load_etf_quotes if is_etf else self._load_stock_quotes
+        quote = loader([thscode]).get(code)
+        if quote is None:
+            raise DataFetchError("HiThink quote unavailable for requested target")
+        return deepcopy(quote)
+
+    def prefetch_realtime_quotes(self, stock_codes: Sequence[str], batch_size: int = _MAX_BATCH_SIZE) -> int:
+        stocks: List[str] = []
+        etfs: List[str] = []
+        for stock_code in stock_codes:
+            try:
+                thscode, _code, is_etf = self._target_info(stock_code)
+            except DataFetchError:
+                continue
+            bucket = etfs if is_etf else stocks
+            if thscode not in bucket:
+                bucket.append(thscode)
+        size = max(1, min(int(batch_size), _MAX_BATCH_SIZE))
+        count = 0
+        for loader, bucket in ((self._load_stock_quotes, stocks), (self._load_etf_quotes, etfs)):
+            for start in range(0, len(bucket), size):
+                try:
+                    count += len(loader(bucket[start : start + size]))
+                except DataFetchError:
+                    continue
+        return count
+
+    def get_stock_name(self, stock_code: str) -> Optional[str]:
+        try:
+            thscode, code, is_etf = self._target_info(stock_code)
+        except DataFetchError:
+            return None
+        with self._lock:
+            cached = self._names.get(code)
+            if cached:
+                return cached
+        if not self.is_available("stock_name"):
+            return None
+        asset_type = "fund-etf" if is_etf else "a-share"
+        try:
+            payload = self._request(
+                _TICKER_SEARCH_PATH,
+                {"q": thscode, "asset_type": asset_type, "limit": 10},
+                capability="stock_name",
+            )
+        except DataFetchError:
+            return None
+        data = payload.get("data") or {}
+        items = data.get("item") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            return None
+        for row in items:
+            if not isinstance(row, dict):
+                continue
+            row_thscode = str(row.get("thscode") or "").strip().upper()
+            name = str(row.get("name") or "").strip()
+            if row_thscode == thscode.upper() and name:
+                with self._lock:
+                    self._names[code] = name
+                return name
+        return None

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Offline tests for the optional HiThink A-share daily source."""
+"""Offline tests for the optional HiThink A-share and ETF data source."""
 
 import logging
 import os
@@ -12,6 +12,7 @@ import pandas as pd
 
 from data_provider.base import STANDARD_COLUMNS, BaseFetcher, DataFetchError, DataFetcherManager
 from data_provider.hithink_fetcher import HiThinkFetcher
+from data_provider.realtime_types import RealtimeSource
 from src.config import Config, get_config
 from src.services.data_capability_service import DataCapabilityService
 from src.storage import DatabaseManager
@@ -65,12 +66,21 @@ def _payload(bars):
 class HiThinkDailySourceTestCase(unittest.TestCase):
     def setUp(self):
         self._previous_key = getattr(get_config(), "hithink_finance_api_key", None)
+        self._previous_priority = getattr(get_config(), "hithink_priority", 100)
+        self._previous_realtime_priority = getattr(get_config(), "realtime_source_priority", None)
+        self._previous_prefetch = getattr(get_config(), "prefetch_realtime_quotes", None)
         os.environ.pop("HITHINK_FINANCE_API_KEY", None)
+        os.environ.pop("HITHINK_PRIORITY", None)
         DataFetcherManager.reset_daily_source_health()
 
     def tearDown(self):
         DataFetcherManager.reset_daily_source_health()
         get_config().hithink_finance_api_key = self._previous_key
+        get_config().hithink_priority = self._previous_priority
+        if self._previous_realtime_priority is not None:
+            get_config().realtime_source_priority = self._previous_realtime_priority
+        if self._previous_prefetch is not None:
+            get_config().prefetch_realtime_quotes = self._previous_prefetch
         Config.reset_instance()
 
     def test_missing_key_does_not_register_fetcher(self):
@@ -80,19 +90,31 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
         self.assertNotIn("HiThinkFetcher", [fetcher.name for fetcher in manager._fetchers])
         self.assertNotIn("HiThinkFetcher", DataFetcherManager._CN_INDEX_DAILY_SOURCE_ORDER)
 
-    def test_configured_key_registers_last_daily_fetcher_only(self):
+    def test_configured_key_registers_with_default_priority_and_capabilities(self):
         get_config().hithink_finance_api_key = "unit-test-key"
+        get_config().hithink_priority = 100
         manager = DataFetcherManager()
         fetcher = next(item for item in manager._fetchers if item.name == "HiThinkFetcher")
 
         self.assertEqual(fetcher.priority, 100)
         self.assertEqual(fetcher.kline_adjust, "none")
         self.assertEqual(fetcher.timeout, 15.0)
+        self.assertIn("get_realtime_quote", HiThinkFetcher.__dict__)
+        self.assertIn("prefetch_realtime_quotes", HiThinkFetcher.__dict__)
+        self.assertIn("get_stock_name", HiThinkFetcher.__dict__)
         self.assertNotIn("prefetch_daily_klines", HiThinkFetcher.__dict__)
-        self.assertNotIn("get_realtime_quote", HiThinkFetcher.__dict__)
-        self.assertNotIn("get_stock_name", HiThinkFetcher.__dict__)
         self.assertNotIn("get_main_indices", HiThinkFetcher.__dict__)
         self.assertNotIn("get_index_daily_data", HiThinkFetcher.__dict__)
+
+    def test_configured_priority_orders_hithink_in_manager(self):
+        get_config().hithink_finance_api_key = "unit-test-key"
+        get_config().hithink_priority = 0
+        manager = DataFetcherManager()
+        fetcher = next(item for item in manager._fetchers if item.name == "HiThinkFetcher")
+        tencent = next(item for item in manager._fetchers if item.name == "TencentFetcher")
+
+        self.assertEqual(fetcher.priority, 0)
+        self.assertLess(manager._fetchers.index(fetcher), manager._fetchers.index(tencent))
 
     def test_market_support_is_cn_only(self):
         fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
@@ -180,9 +202,12 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
     def test_non_a_share_targets_do_not_call_http(self):
         fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
         with patch("data_provider.hithink_fetcher.requests.get") as get:
-            for code in ("510050", "00700", "AAPL", "sh000001"):
+            for code in ("00700", "AAPL", "sh000001"):
                 with self.assertRaises(DataFetchError):
                     fetcher._fetch_raw_data(code, "2024-01-02", "2024-01-04")
+                with self.assertRaises(DataFetchError):
+                    fetcher.get_realtime_quote(code)
+                self.assertIsNone(fetcher.get_stock_name(code))
         get.assert_not_called()
 
     def test_permission_denial_cools_daily_data_only(self):
@@ -290,7 +315,7 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
         self.assertEqual(len(frame), 1)
         self.assertEqual(fallback.calls, 1)
 
-    def test_etf_rejection_does_not_open_the_daily_circuit(self):
+    def test_unsupported_target_rejection_does_not_open_the_daily_circuit(self):
         hithink = HiThinkFetcher("unit-test-key", retry_backoff=0)
         calls = []
         with patch(
@@ -302,9 +327,16 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
             ]))]),
         ):
             manager = DataFetcherManager(fetchers=[hithink])
-            for code in ("510050", "159915", "512400"):
+            for code in ("00700", "AAPL"):
                 with self.assertRaises(DataFetchError):
                     manager.get_daily_data(code, start_date="2024-01-02", end_date="2024-01-04")
+            index_frame, index_source = manager.get_daily_data(
+                "sh000001",
+                start_date="2024-01-02",
+                end_date="2024-01-04",
+            )
+            self.assertTrue(index_frame.empty)
+            self.assertEqual(index_source, "")
             frame, source = manager.get_daily_data(
                 "600519",
                 start_date="2024-01-02",
@@ -452,7 +484,7 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
             Config.reset_instance()
             temp_dir.cleanup()
 
-    def test_capability_overview_keeps_hithink_on_cn_daily(self):
+    def test_capability_overview_reports_hithink_cn_daily_and_realtime(self):
         get_config().hithink_finance_api_key = "unit-test-key"
         manager = DataFetcherManager(fetchers=[HiThinkFetcher("unit-test-key", retry_backoff=0)])
         overview = DataCapabilityService(config=get_config(), fetcher_manager=manager).get_overview()
@@ -463,6 +495,7 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
         self.assertIn("hithink", providers)
         self.assertTrue(providers["hithink"]["configured"])
         self.assertEqual(providers["hithink"]["dataset_markets"]["kline.daily"], ["cn"])
+        self.assertEqual(providers["hithink"]["dataset_markets"]["quote.realtime"], ["cn"])
         self.assertIn("hithink", generic["providers"])
         self.assertNotIn("hithinkfetcher", generic["providers"])
         self.assertNotIn("unknown_source:hithinkfetcher", generic["warnings"])
@@ -473,15 +506,308 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
             self.assertNotIn("hithink", coverage["fallback_from"])
             self.assertFalse(any("hithink" in warning for warning in coverage["warnings"]))
 
-    def test_config_loads_only_the_api_key(self):
+    def test_config_loads_hithink_key_and_priority(self):
         with patch("src.config.setup_env"), patch.object(Config, "_parse_litellm_yaml", return_value=[]):
-            with patch.dict(os.environ, {"HITHINK_FINANCE_API_KEY": "unit-test-key"}, clear=True):
+            with patch.dict(
+                os.environ,
+                {"HITHINK_FINANCE_API_KEY": "unit-test-key", "HITHINK_PRIORITY": "1"},
+                clear=True,
+            ):
                 configured = Config._load_from_env()
+            with patch.dict(os.environ, {"HITHINK_FINANCE_API_KEY": "unit-test-key"}, clear=True):
+                default_priority = Config._load_from_env()
             with patch.dict(os.environ, {}, clear=True):
                 missing = Config._load_from_env()
 
         self.assertEqual(configured.hithink_finance_api_key, "unit-test-key")
+        self.assertEqual(configured.hithink_priority, 1)
+        self.assertEqual(default_priority.hithink_priority, 100)
+        self.assertNotIn("hithink", default_priority.realtime_source_priority)
         self.assertIsNone(missing.hithink_finance_api_key)
+        self.assertEqual(missing.hithink_priority, 100)
+
+    def test_etf_daily_uses_forward_adjusted_fund_endpoint_and_separate_cache(self):
+        fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        calls = []
+        responses = [
+            _Response({
+                "code": 0,
+                "data": {
+                    "thscode": "512170.SH",
+                    "interval": "1d",
+                    "adjust": None,
+                    "item": [
+                        _bar("2024-01-02", 0.31, 10000),
+                        _bar("2024-01-03", 0.32, 12000),
+                        _bar("2024-01-04", 0.33, 11000),
+                    ],
+                },
+            }),
+        ]
+        with patch("data_provider.hithink_fetcher.requests.get", side_effect=self._capture(calls, responses)):
+            frame = fetcher.get_daily_data("512170", start_date="2024-01-02", end_date="2024-01-04")
+            fetcher.get_daily_data("512170", start_date="2024-01-02", end_date="2024-01-04")
+
+        self.assertEqual(len(calls), 1)
+        url, params, headers, _timeout = calls[0]
+        self.assertTrue(url.endswith("/api/fund/market/historical"))
+        self.assertEqual(params["thscode"], "512170.SH")
+        self.assertEqual(params["interval"], "1d")
+        self.assertNotIn("adjust", params)
+        self.assertEqual(headers["X-api-key"], "unit-test-key")
+        self.assertEqual(list(frame["close"]), [0.31, 0.32, 0.33])
+        self.assertEqual(frame.attrs["price_adjustment"], "forward")
+        self.assertIn(("512170.SH", "forward"), fetcher._daily_cache)
+        self.assertNotIn(("512170.SH", "none"), fetcher._daily_cache)
+
+    def test_etf_permission_denial_does_not_cool_stock_daily(self):
+        fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        calls = []
+        with patch(
+            "data_provider.hithink_fetcher.requests.get",
+            side_effect=self._capture(calls, [_Response({"code": 2003, "message": "denied"})]),
+        ):
+            with self.assertRaises(DataFetchError):
+                fetcher._fetch_raw_data("512170", "2024-01-02", "2024-01-04")
+
+        self.assertTrue(fetcher.is_available())
+        self.assertTrue(fetcher.is_available("daily_data"))
+        self.assertFalse(fetcher.is_available("etf_daily"))
+
+    def test_stock_realtime_quote_enriches_with_valuation_and_caches(self):
+        fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        calls = []
+        responses = [
+            _Response({
+                "code": 0,
+                "data": {
+                    "timestamp": 1784275991000,
+                    "total": 1,
+                    "item": [{
+                        "thscode": "600519.SH",
+                        "ticker": "600519",
+                        "volume": 3098875,
+                        "turnover": 3937375200,
+                        "last_price": 1277.8,
+                        "price_change": 21.8,
+                        "price_change_ratio_pct": 1.74,
+                        "open_price": 1252.08,
+                        "high_price": 1282.0,
+                        "low_price": 1250.21,
+                        "prev_price": 1256.0,
+                    }],
+                },
+            }),
+            _Response({
+                "code": 0,
+                "data": {
+                    "timestamp": 1784736000000,
+                    "total": 1,
+                    "item": [{
+                        "thscode": "600519.SH",
+                        "ticker": "600519",
+                        "name": "贵州茅台",
+                        "pe_ttm": 21.3567,
+                        "pe_mrq": 20.8841,
+                        "pb_mrq": 7.1532,
+                        "ps_ttm": 10.3284,
+                        "pcf_ttm": 19.7716,
+                    }],
+                },
+            }),
+        ]
+        with patch("data_provider.hithink_fetcher.requests.get", side_effect=self._capture(calls, responses)):
+            first = fetcher.get_realtime_quote("600519")
+            first.price = 1.0  # ensure cache returns defensive copy
+            second = fetcher.get_realtime_quote("600519")
+
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0][0].endswith("/api/a-share/prices/snapshot"))
+        self.assertEqual(calls[0][1]["thscodes"], "600519.SH")
+        self.assertTrue(calls[1][0].endswith("/api/a-share/valuations/snapshot"))
+        self.assertEqual(calls[1][1]["thscodes"], "600519.SH")
+        self.assertEqual(second.source, RealtimeSource.HITHINK)
+        self.assertEqual(second.quote_type, "EQUITY")
+        self.assertEqual(second.name, "贵州茅台")
+        self.assertEqual(second.price, 1277.8)
+        self.assertEqual(second.volume, 3098875)
+        self.assertEqual(second.amount, 3937375200.0)
+        self.assertAlmostEqual(second.pe_ratio, 21.3567, places=4)
+        self.assertAlmostEqual(second.pb_ratio, 7.1532, places=4)
+        self.assertIsNotNone(second.provider_timestamp)
+
+    def test_valuation_failure_is_fail_open_for_stock_quote(self):
+        fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        calls = []
+        responses = [
+            _Response({
+                "code": 0,
+                "data": {
+                    "timestamp": 1784275991000,
+                    "item": [{
+                        "thscode": "000883.SZ",
+                        "ticker": "000883",
+                        "volume": 100000,
+                        "turnover": 458000,
+                        "last_price": 4.58,
+                        "price_change": 0.0,
+                        "price_change_ratio_pct": 0.0,
+                        "open_price": 4.58,
+                        "high_price": 4.60,
+                        "low_price": 4.55,
+                        "prev_price": 4.58,
+                    }],
+                },
+            }),
+            _Response({"code": 2003, "message": "denied"}),
+        ]
+        with patch("data_provider.hithink_fetcher.requests.get", side_effect=self._capture(calls, responses)):
+            quote = fetcher.get_realtime_quote("000883")
+
+        self.assertEqual(quote.price, 4.58)
+        self.assertIsNone(quote.pe_ratio)
+        self.assertIsNone(quote.pb_ratio)
+        self.assertTrue(fetcher.is_available("realtime_quote"))
+        self.assertFalse(fetcher.is_available("valuation"))
+
+    def test_etf_realtime_quote_uses_singular_thscode_param(self):
+        fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        calls = []
+        responses = [
+            _Response({
+                "code": 0,
+                "data": {
+                    "timestamp": 1784210584000,
+                    "item": [{
+                        "thscode": "512170.SH",
+                        "ticker": "512170",
+                        "last_price": 0.345,
+                        "open_price": 0.342,
+                        "high_price": 0.349,
+                        "low_price": 0.340,
+                        "prev_price": 0.341,
+                        "price_change_ratio_pct": 1.17,
+                        "price_change": 0.004,
+                        "volume": 12345600,
+                        "turnover": 4259232,
+                        "price_amplitude_ratio_pct": 2.64,
+                        "turnover_ratio_pct": 3.21,
+                    }],
+                },
+            }),
+        ]
+        with patch("data_provider.hithink_fetcher.requests.get", side_effect=self._capture(calls, responses)):
+            quote = fetcher.get_realtime_quote("512170")
+
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0][0].endswith("/api/fund/market/snapshot"))
+        self.assertEqual(calls[0][1], {"thscode": "512170.SH"})
+        self.assertEqual(quote.source, RealtimeSource.HITHINK)
+        self.assertEqual(quote.quote_type, "ETF")
+        self.assertEqual(quote.price, 0.345)
+        self.assertEqual(quote.amplitude, 2.64)
+        self.assertEqual(quote.turnover_rate, 3.21)
+        self.assertIsNone(quote.pe_ratio)
+        self.assertIsNone(quote.pb_ratio)
+
+    def test_prefetch_realtime_quotes_groups_and_skips_unsupported(self):
+        fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        calls = []
+
+        def _fake_get(url, params=None, headers=None, timeout=None):
+            calls.append((url, params))
+            if url.endswith("/api/a-share/prices/snapshot"):
+                return _Response({"code": 0, "data": {"timestamp": 1784275991000, "item": [
+                    {"thscode": "000883.SZ", "ticker": "000883", "last_price": 4.58, "volume": 1000, "turnover": 4580},
+                ]}})
+            if url.endswith("/api/a-share/valuations/snapshot"):
+                return _Response({"code": 0, "data": {"item": [
+                    {"thscode": "000883.SZ", "ticker": "000883", "name": "湖北能源", "pe_ttm": 12.3, "pb_mrq": 0.9},
+                ]}})
+            if url.endswith("/api/fund/market/snapshot"):
+                return _Response({"code": 0, "data": {"timestamp": 1784210584000, "item": [
+                    {"thscode": "512170.SH", "ticker": "512170", "last_price": 0.34, "volume": 2000, "turnover": 680},
+                    {"thscode": "513330.SH", "ticker": "513330", "last_price": 0.45, "volume": 3000, "turnover": 1350},
+                ]}})
+            raise AssertionError(f"unexpected url: {url}")
+
+        with patch("data_provider.hithink_fetcher.requests.get", side_effect=_fake_get):
+            count = fetcher.prefetch_realtime_quotes(["000883", "512170", "AAPL", "00700", "sh000001", "513330"])
+            self.assertEqual(count, 3)
+            self.assertEqual(fetcher.get_realtime_quote("000883").name, "湖北能源")
+            self.assertEqual(fetcher.get_realtime_quote("513330").price, 0.45)
+
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0][1], {"thscodes": "000883.SZ"})
+        self.assertEqual(calls[2][1], {"thscode": "512170.SH,513330.SH"})
+
+    def test_get_stock_name_uses_ticker_search_and_caches(self):
+        fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        calls = []
+        responses = [
+            _Response({"code": 0, "data": {"item": [
+                {"thscode": "512170.SH", "ticker": "512170", "name": "医疗ETF华宝"},
+            ]}}),
+        ]
+        with patch("data_provider.hithink_fetcher.requests.get", side_effect=self._capture(calls, responses)):
+            self.assertEqual(fetcher.get_stock_name("512170"), "医疗ETF华宝")
+            self.assertEqual(fetcher.get_stock_name("512170"), "医疗ETF华宝")
+
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0][0].endswith("/api/meta/tickers/search"))
+        self.assertEqual(calls[0][1], {"q": "512170.SH", "asset_type": "fund-etf", "limit": 10})
+
+    def test_daily_limited_stops_retrying_immediately(self):
+        fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        calls = []
+        with patch(
+            "data_provider.hithink_fetcher.requests.get",
+            side_effect=self._capture(
+                calls,
+                [_Response({"code": 4001, "message": "daily_limited: quota exhausted"}, status_code=429)],
+            ),
+        ):
+            with self.assertRaises(DataFetchError):
+                fetcher._fetch_raw_data("600519", "2024-01-02", "2024-01-04")
+
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(fetcher.is_available())
+        self.assertFalse(fetcher.is_available("realtime_quote"))
+
+    def test_manager_realtime_and_prefetch_route_to_hithink(self):
+        get_config().realtime_source_priority = "hithink,tencent"
+        get_config().prefetch_realtime_quotes = True
+        get_config().enable_realtime_quote = True
+        hithink = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        manager = DataFetcherManager(fetchers=[hithink])
+
+        def _fake_get(url, params=None, headers=None, timeout=None):
+            if url.endswith("/api/a-share/prices/snapshot"):
+                return _Response({"code": 0, "data": {"timestamp": 1784275991000, "item": [
+                    {"thscode": "000883.SZ", "ticker": "000883", "last_price": 4.58, "volume": 1000, "turnover": 4580},
+                    {"thscode": "002415.SZ", "ticker": "002415", "last_price": 35.62, "volume": 2000, "turnover": 71240},
+                    {"thscode": "300226.SZ", "ticker": "300226", "last_price": 15.15, "volume": 3000, "turnover": 45450},
+                ]}})
+            if url.endswith("/api/a-share/valuations/snapshot"):
+                return _Response({"code": 0, "data": {"item": [
+                    {"thscode": "000883.SZ", "ticker": "000883", "name": "湖北能源", "pe_ttm": 11.2, "pb_mrq": 0.8},
+                ]}})
+            if url.endswith("/api/fund/market/snapshot"):
+                return _Response({"code": 0, "data": {"timestamp": 1784210584000, "item": [
+                    {"thscode": "512170.SH", "ticker": "512170", "last_price": 0.34, "volume": 4000, "turnover": 1360},
+                    {"thscode": "513330.SH", "ticker": "513330", "last_price": 0.45, "volume": 5000, "turnover": 2250},
+                ]}})
+            raise AssertionError(f"unexpected url: {url}")
+
+        with patch("data_provider.hithink_fetcher.requests.get", side_effect=_fake_get):
+            prefetched = manager.prefetch_realtime_quotes(["000883", "002415", "300226", "512170", "513330"])
+            quote = manager.get_realtime_quote("000883")
+
+        self.assertEqual(prefetched, 5)
+        self.assertIsNotNone(quote)
+        self.assertEqual(quote.source, RealtimeSource.HITHINK)
+        self.assertEqual(quote.name, "湖北能源")
+        self.assertEqual(quote.price, 4.58)
 
     @staticmethod
     def _capture(calls, responses):

@@ -1970,7 +1970,7 @@ class DataFetcherManager:
           3. BaostockFetcher (Priority 3)
           4. YfinanceFetcher (Priority 4)
           5. TencentFetcher (Priority 5) - 未配置 HiThink 时，内置 A 股日线源的最后一家
-        - 配置 HITHINK_FINANCE_API_KEY 时，HiThinkFetcher 固定优先级 100，默认排在腾讯之后；其他源优先级大于 100 时排到它前面
+        - 配置 HITHINK_FINANCE_API_KEY 时，HiThinkFetcher 默认优先级 100（可通过 HITHINK_PRIORITY 调整），排在腾讯之后；支持 A 股/ETF 日 K、实时快照、估值与名称查询
         """
         from src.config import get_config
         from .efinance_fetcher import EfinanceFetcher
@@ -2062,7 +2062,12 @@ class DataFetcherManager:
             hithink_fetchers = []
             if hithink_key:
                 from .hithink_fetcher import HiThinkFetcher
-                hithink_fetchers.append(HiThinkFetcher(hithink_key))
+                hithink_fetchers.append(
+                    HiThinkFetcher(
+                        hithink_key,
+                        priority=getattr(config, "hithink_priority", 100),
+                    )
+                )
             else:
                 logger.debug("[data source init] skip unconfigured HiThinkFetcher")
             self._fetchers = [
@@ -2478,9 +2483,9 @@ class DataFetcherManager:
         
         # 检查优先级中是否包含适合批量预取的数据源
         # efinance/akshare_em/tushare 通过一次调用填充全市场缓存；
-        # tickplus / tickflow 只预取当前自选股，避免全市场请求。
+        # tickplus / tickflow / hithink 只预取当前自选股，避免全市场请求。
         priority = config.realtime_source_priority.lower()
-        prefetch_sources = ['efinance', 'akshare_em', 'tushare', 'tickplus', 'tickflow']
+        prefetch_sources = ['efinance', 'akshare_em', 'tushare', 'tickplus', 'tickflow', 'hithink']
         
         # 如果优先级中前两个都不是可预取数据源，跳过预取
         # 因为新浪/腾讯是单股票查询，不需要预取
@@ -2517,9 +2522,13 @@ class DataFetcherManager:
             stock_codes[0],
         )
         
-        # TickPlus / TickFlow 使用当前标的的批量接口；其他源通过首次查询触发自身缓存。
-        if prefetch_source in {"tickplus", "tickflow"}:
-            fetcher_name = "TickPlusFetcher" if prefetch_source == "tickplus" else "TickFlowFetcher"
+        # TickPlus / TickFlow / HiThink 使用当前标的的批量接口；其他源通过首次查询触发自身缓存。
+        if prefetch_source in {"tickplus", "tickflow", "hithink"}:
+            fetcher_name = {
+                "tickplus": "TickPlusFetcher",
+                "tickflow": "TickFlowFetcher",
+                "hithink": "HiThinkFetcher",
+            }[prefetch_source]
             fetcher = self._get_fetcher_by_name(fetcher_name, capability="realtime_quote")
             if fetcher is None or not hasattr(fetcher, "prefetch_realtime_quotes"):
                 logger.info(
@@ -2532,7 +2541,7 @@ class DataFetcherManager:
                         fetcher,
                         "prefetch_realtime_quotes",
                         stock_codes,
-                        batch_size=100 if prefetch_source == "tickplus" else getattr(config, "tickflow_batch_size", 100),
+                        batch_size=getattr(config, "tickflow_batch_size", 100) if prefetch_source == "tickflow" else 100,
                     )
                     or 0
                 )
@@ -2999,8 +3008,12 @@ class DataFetcherManager:
                         )
                         quote = self._call_fetcher_method(fetcher, 'get_realtime_quote', raw_stock_code or stock_code)
 
-                elif source in {"tickplus", "tickflow"}:
-                    fetcher_name = "TickPlusFetcher" if source == "tickplus" else "TickFlowFetcher"
+                elif source in {"tickplus", "tickflow", "hithink"}:
+                    fetcher_name = {
+                        "tickplus": "TickPlusFetcher",
+                        "tickflow": "TickFlowFetcher",
+                        "hithink": "HiThinkFetcher",
+                    }[source]
                     fetcher = self._get_fetcher_by_name(fetcher_name, capability="realtime_quote")
                     if fetcher is not None and hasattr(fetcher, 'get_realtime_quote'):
                         record_provider_run_started(

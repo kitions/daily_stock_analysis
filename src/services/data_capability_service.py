@@ -130,7 +130,7 @@ _PROVIDER_DEFINITIONS: Sequence[_ProviderDefinition] = (
         name="hithink",
         label="HiThink",
         fetcher_name="HiThinkFetcher",
-        dataset_markets={"kline.daily": ("cn",)},
+        dataset_markets={"quote.realtime": ("cn",), "kline.daily": ("cn",)},
     ),
     _ProviderDefinition(
         name="longbridge",
@@ -189,6 +189,7 @@ _REALTIME_SOURCE_PROVIDER = {
     "tushare": "tushare",
     "tickplus": "tickplus",
     "tickflow": "tickflow",
+    "hithink": "hithink",
     "futu": "futu",
     "longbridge": "longbridge",
     "akshare": "akshare",
@@ -213,6 +214,7 @@ _CN_REALTIME_SOURCES = {
     "tushare",
     "tickplus",
     "tickflow",
+    "hithink",
     "futu",
 }
 
@@ -402,6 +404,9 @@ class DataCapabilityService:
             return priority if isinstance(priority, int) else None
         if definition.name == "tickflow":
             priority = getattr(self.config, "tickflow_priority", None)
+            return priority if isinstance(priority, int) else None
+        if definition.name == "hithink":
+            priority = getattr(self.config, "hithink_priority", 100)
             return priority if isinstance(priority, int) else None
         return None
 
