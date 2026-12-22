@@ -102,8 +102,13 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
         self.assertIn("get_realtime_quote", HiThinkFetcher.__dict__)
         self.assertIn("prefetch_realtime_quotes", HiThinkFetcher.__dict__)
         self.assertIn("get_stock_name", HiThinkFetcher.__dict__)
+        self.assertIn("get_main_indices", HiThinkFetcher.__dict__)
+        self.assertIn("get_belong_board", HiThinkFetcher.__dict__)
+        self.assertIn("get_hot_stocks", HiThinkFetcher.__dict__)
+        self.assertIn("get_limit_up_pool", HiThinkFetcher.__dict__)
+        self.assertIn("get_dragon_tiger_list", HiThinkFetcher.__dict__)
+        self.assertIn("get_financial_indicators", HiThinkFetcher.__dict__)
         self.assertNotIn("prefetch_daily_klines", HiThinkFetcher.__dict__)
-        self.assertNotIn("get_main_indices", HiThinkFetcher.__dict__)
         self.assertNotIn("get_index_daily_data", HiThinkFetcher.__dict__)
 
     def test_configured_priority_orders_hithink_in_manager(self):
@@ -808,6 +813,135 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
         self.assertEqual(quote.source, RealtimeSource.HITHINK)
         self.assertEqual(quote.name, "湖北能源")
         self.assertEqual(quote.price, 4.58)
+
+    def test_get_main_indices_returns_all_six_cn_indices(self):
+        fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        calls = []
+        payload = {
+            "code": 0,
+            "data": {
+                "timestamp": 1784275991000,
+                "total": 6,
+                "item": [
+                    {
+                        "thscode": sym,
+                        "ticker": sym.split(".")[0],
+                        "last_price": 3000.0 + idx,
+                        "price_change": 10.0,
+                        "price_change_ratio_pct": 0.33,
+                        "open_price": 2990.0,
+                        "high_price": 3020.0,
+                        "low_price": 2980.0,
+                        "prev_price": 2990.0 + idx,
+                        "volume": 1000000,
+                        "turnover": 5000000000,
+                    }
+                    for idx, sym in enumerate(
+                        ("000001.SH", "399001.SZ", "399006.SZ", "000688.SH", "000016.SH", "000300.SH")
+                    )
+                ],
+            },
+        }
+        with patch("data_provider.hithink_fetcher.requests.get", side_effect=self._capture(calls, [_Response(payload)])):
+            self.assertIsNone(fetcher.get_main_indices(region="us"))
+            rows = fetcher.get_main_indices(region="cn")
+
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0][0].endswith("/api/a-share-index/prices/snapshot"))
+        self.assertEqual(len(rows), 6)
+        self.assertEqual(rows[0]["code"], "000001")
+        self.assertEqual(rows[0]["name"], "上证指数")
+        self.assertEqual(rows[0]["current"], 3000.0)
+        self.assertEqual(rows[0]["change_pct"], 0.33)
+        self.assertGreater(rows[0]["amplitude"], 0)
+
+    def test_get_belong_board_normalizes_and_skips_etf(self):
+        fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        calls = []
+        payload = {
+            "code": 0,
+            "data": {
+                "item": [{
+                    "thscode": "000883.SZ",
+                    "index_list": [
+                        {"thscode": "881145.TI", "name": "电力", "type": "industry"},
+                        {"thscode": "885338.TI", "name": "水利", "type": "cn_concept"},
+                    ],
+                }],
+            },
+        }
+        with patch("data_provider.hithink_fetcher.requests.get", side_effect=self._capture(calls, [_Response(payload)])):
+            self.assertIsNone(fetcher.get_belong_board("512170"))
+            boards = fetcher.get_belong_board("000883")
+
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0][0].endswith("/api/a-share-index/constituents/ths-index-list-by-stock"))
+        self.assertEqual(calls[0][1], {"thscode": "000883.SZ"})
+        self.assertEqual(len(boards), 2)
+        self.assertEqual(boards[0], {"name": "电力", "code": "881145.TI", "type": "industry"})
+
+    def test_hot_stocks_and_limit_up_pool(self):
+        fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        calls = []
+
+        def _fake_get(url, params=None, headers=None, timeout=None):
+            calls.append((url, params))
+            if url.endswith("/api/a-share/special-data/hot-stock-list"):
+                return _Response({"code": 0, "data": {"item": [
+                    {"thscode": "603822.SH", "ticker": "603822", "name": "嘉澳环保", "rank": 1, "heat": "1941909", "rank_change": 7, "rank_trend": "up"},
+                ]}})
+            if url.endswith("/api/a-share/special-data/limit-up-pool"):
+                return _Response({"code": 0, "data": {"item": [
+                    {
+                        "thscode": "603986.SH",
+                        "ticker": "603986",
+                        "name": "兆易创新",
+                        "last_price": 118.23,
+                        "price_change_ratio_pct": 10.0,
+                        "limit_up_time": "09:34",
+                        "open_times": 1,
+                        "limit_up_reason": "存储芯片",
+                        "continue_day_text": "2连板",
+                        "continue_day_cnt": 2,
+                        "seal_money": 123456789.0,
+                    },
+                ]}})
+            raise AssertionError(f"unexpected url: {url}")
+
+        with patch("data_provider.hithink_fetcher.requests.get", side_effect=_fake_get):
+            hot = fetcher.get_hot_stocks(n=5)
+            pool = fetcher.get_limit_up_pool(date="20261222", n=10)
+
+        self.assertEqual(hot[0]["code"], "603822")
+        self.assertEqual(hot[0]["source"], "同花顺热榜")
+        self.assertEqual(pool[0]["code"], "603986")
+        self.assertEqual(pool[0]["consecutive_boards"], 2)
+        self.assertEqual(pool[0]["break_count"], 1)
+        self.assertEqual(pool[0]["limit_up_reason"], "存储芯片")
+        self.assertIn("date_ms", calls[1][1])
+
+    def test_dragon_tiger_and_financial_indicators(self):
+        fetcher = HiThinkFetcher("unit-test-key", retry_backoff=0)
+        calls = []
+
+        def _fake_get(url, params=None, headers=None, timeout=None):
+            calls.append((url, params))
+            if url.endswith("/api/a-share/special-data/dragon-tiger-list"):
+                return _Response({"code": 0, "data": {"trade_date": "2026-12-21", "board_type": "all", "stock_items": []}})
+            if url.endswith("/api/a-share/financials/indicators"):
+                return _Response({"code": 0, "data": {"thscode": "000883.SZ", "report": "2026-3", "abilities": []}})
+            raise AssertionError(f"unexpected url: {url}")
+
+        with patch("data_provider.hithink_fetcher.requests.get", side_effect=_fake_get):
+            self.assertIsNone(fetcher.get_dragon_tiger_list(board_type="invalid"))
+            self.assertIsNone(fetcher.get_financial_indicators("000883", "bad"))
+            self.assertIsNone(fetcher.get_financial_indicators("512170", "2026-3"))
+            lhb = fetcher.get_dragon_tiger_list(date="20261221", board_type="all")
+            fin = fetcher.get_financial_indicators("000883", "2026-3")
+
+        self.assertEqual(lhb["trade_date"], "2026-12-21")
+        self.assertEqual(fin["report"], "2026-3")
+        self.assertEqual(len(calls), 2)
 
     @staticmethod
     def _capture(calls, responses):

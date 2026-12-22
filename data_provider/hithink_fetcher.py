@@ -9,6 +9,12 @@ header ``X-api-key``):
 - ``GET /api/fund/market/historical`` (forward-adjusted ETF daily K-lines)
 - ``GET /api/fund/market/snapshot`` (ETF realtime quote snapshot, batch)
 - ``GET /api/meta/tickers/search`` (stock/ETF display name lookup)
+- ``GET /api/a-share-index/prices/snapshot`` (main A-share index snapshot)
+- ``GET /api/a-share-index/constituents/ths-index-list-by-stock`` (stock belong boards)
+- ``GET /api/a-share/special-data/hot-stock-list`` (THS hot stocks list)
+- ``GET /api/a-share/special-data/limit-up-pool`` (limit-up pool & streak ladder)
+- ``GET /api/a-share/special-data/dragon-tiger-list`` (dragon-tiger list)
+- ``GET /api/a-share/financials/indicators`` (five-dimension financial indicators)
 
 API keys and raw provider error bodies are never written into logs or exception
 messages. Unsupported markets (HK, US, JP, KR, TW, AU) and indices are rejected
@@ -44,6 +50,22 @@ _VALUATION_PATH = "/api/a-share/valuations/snapshot"
 _ETF_HISTORICAL_PATH = "/api/fund/market/historical"
 _ETF_SNAPSHOT_PATH = "/api/fund/market/snapshot"
 _TICKER_SEARCH_PATH = "/api/meta/tickers/search"
+_INDEX_SNAPSHOT_PATH = "/api/a-share-index/prices/snapshot"
+_BELONG_BOARD_PATH = "/api/a-share-index/constituents/ths-index-list-by-stock"
+_HOT_STOCK_LIST_PATH = "/api/a-share/special-data/hot-stock-list"
+_LIMIT_UP_POOL_PATH = "/api/a-share/special-data/limit-up-pool"
+_DRAGON_TIGER_LIST_PATH = "/api/a-share/special-data/dragon-tiger-list"
+_FINANCIAL_INDICATORS_PATH = "/api/a-share/financials/indicators"
+_CN_MAIN_INDICES = (
+    ("000001.SH", "000001", "上证指数"),
+    ("399001.SZ", "399001", "深证成指"),
+    ("399006.SZ", "399006", "创业板指"),
+    ("000688.SH", "000688", "科创50"),
+    ("000016.SH", "000016", "上证50"),
+    ("000300.SH", "000300", "沪深300"),
+)
+_REPORT_PERIOD_RE = re.compile(r"^\d{4}-[1-4]$")
+_VALID_DRAGON_TIGER_BOARDS = {"all", "org", "hot_money"}
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
 # Stay under the documented 10-year A-share window and 5-year ETF window,
 # including the end-of-day timestamp.
@@ -968,3 +990,271 @@ class HiThinkFetcher(BaseFetcher):
                     self._names[code] = name
                 return name
         return None
+
+    def get_main_indices(self, region: str = "cn") -> Optional[List[Dict[str, Any]]]:
+        """Fetch main A-share index snapshots via HiThink."""
+        if region != "cn" or not self.is_available("index_snapshot"):
+            return None
+        thscodes = [symbol for symbol, _, _ in _CN_MAIN_INDICES]
+        try:
+            payload = self._request(
+                _INDEX_SNAPSHOT_PATH,
+                {"thscodes": ",".join(thscodes)},
+                capability="index_snapshot",
+            )
+        except DataFetchError:
+            return None
+        data = payload.get("data") or {}
+        items = data.get("item") if isinstance(data, dict) else None
+        if not isinstance(items, list) or not items:
+            return None
+        by_symbol: Dict[str, Dict[str, Any]] = {}
+        for row in items:
+            if not isinstance(row, dict):
+                continue
+            sym = str(row.get("thscode") or "").strip().upper()
+            if sym:
+                by_symbol[sym] = row
+        results: List[Dict[str, Any]] = []
+        for symbol, code, name in _CN_MAIN_INDICES:
+            row = by_symbol.get(symbol)
+            if not row:
+                continue
+            current = self._finite_float(row.get("last_price")) or 0.0
+            prev_close = self._finite_float(row.get("prev_price")) or 0.0
+            high = self._finite_float(row.get("high_price")) or 0.0
+            low = self._finite_float(row.get("low_price")) or 0.0
+            change = self._finite_float(row.get("price_change"))
+            if change is None:
+                change = current - prev_close if current or prev_close else 0.0
+            change_pct = self._finite_float(row.get("price_change_ratio_pct"))
+            if change_pct is None:
+                change_pct = ((current / prev_close) - 1) * 100 if prev_close > 0 else 0.0
+            amplitude = ((high - low) / prev_close * 100) if prev_close > 0 else 0.0
+            results.append(
+                {
+                    "code": code,
+                    "name": name,
+                    "current": current,
+                    "change": change,
+                    "change_pct": change_pct,
+                    "open": self._finite_float(row.get("open_price")) or 0.0,
+                    "high": high,
+                    "low": low,
+                    "prev_close": prev_close,
+                    "volume": self._finite_float(row.get("volume")) or 0.0,
+                    "amount": self._finite_float(row.get("turnover")) or 0.0,
+                    "amplitude": amplitude,
+                }
+            )
+        if len(results) != len(_CN_MAIN_INDICES):
+            logger.warning(
+                "[HiThinkFetcher] incomplete index snapshots: %s/%s",
+                len(results),
+                len(_CN_MAIN_INDICES),
+            )
+            return None
+        return results
+
+    def get_belong_board(self, stock_code: str) -> Optional[List[Dict[str, Any]]]:
+        """Fetch industry/concept/region boards for a single A-share stock."""
+        try:
+            thscode, _code = self._thscode(stock_code)
+        except DataFetchError:
+            return None
+        if not self.is_available("belong_board"):
+            return None
+        try:
+            payload = self._request(
+                _BELONG_BOARD_PATH,
+                {"thscode": thscode},
+                capability="belong_board",
+            )
+        except DataFetchError:
+            return None
+        data = payload.get("data") or {}
+        items = data.get("item") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            return None
+        boards: List[Dict[str, Any]] = []
+        for group in items:
+            if not isinstance(group, dict):
+                continue
+            if str(group.get("thscode") or "").strip().upper() != thscode.upper():
+                continue
+            index_list = group.get("index_list")
+            if not isinstance(index_list, list):
+                continue
+            for entry in index_list:
+                if not isinstance(entry, dict):
+                    continue
+                name = str(entry.get("name") or "").strip()
+                if not name:
+                    continue
+                board: Dict[str, Any] = {"name": name}
+                code = str(entry.get("thscode") or "").strip()
+                board_type = str(entry.get("type") or "").strip()
+                if code:
+                    board["code"] = code
+                if board_type:
+                    board["type"] = board_type
+                boards.append(board)
+        return boards or None
+
+    def get_hot_stocks(self, n: int = 10) -> Optional[List[Dict[str, Any]]]:
+        """Fetch THS A-share hot stocks list."""
+        if not self.is_available("special_data"):
+            return None
+        limit = max(1, min(int(n), _MAX_BATCH_SIZE))
+        try:
+            payload = self._request(
+                _HOT_STOCK_LIST_PATH,
+                {"period": "day", "limit": limit},
+                capability="special_data",
+            )
+        except DataFetchError:
+            return None
+        data = payload.get("data") or {}
+        items = data.get("item") if isinstance(data, dict) else None
+        if not isinstance(items, list) or not items:
+            return None
+        rows: List[Dict[str, Any]] = []
+        for row in items[:limit]:
+            if not isinstance(row, dict):
+                continue
+            code = str(row.get("ticker") or "").strip()
+            if not code:
+                thscode = str(row.get("thscode") or "").strip()
+                code = thscode.split(".", 1)[0]
+            rows.append(
+                {
+                    "rank": safe_int(row.get("rank")),
+                    "code": code,
+                    "name": str(row.get("name") or "").strip(),
+                    "heat": str(row.get("heat") or "").strip(),
+                    "rank_change": safe_int(row.get("rank_change")),
+                    "rank_trend": str(row.get("rank_trend") or "").strip(),
+                    "source": "同花顺热榜",
+                }
+            )
+        return rows or None
+
+    def get_limit_up_pool(
+        self,
+        date: Optional[str] = None,
+        n: int = 20,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Fetch A-share limit-up pool ordered by consecutive boards descending."""
+        if not self.is_available("special_data"):
+            return None
+        size = max(1, min(int(n), 200))
+        params: Dict[str, Any] = {
+            "page": 1,
+            "size": size,
+            "sort_field": "continue_day_cnt",
+            "sort_dir": "desc",
+        }
+        if date:
+            raw = str(date).strip()
+            normalized_date: Optional[str] = None
+            if re.fullmatch(r"\d{8}", raw):
+                normalized_date = f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}"
+            elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+                normalized_date = raw
+            if normalized_date:
+                try:
+                    params["date_ms"] = self._date_to_ms(normalized_date)
+                except ValueError:
+                    return None
+        try:
+            payload = self._request(
+                _LIMIT_UP_POOL_PATH,
+                params,
+                capability="special_data",
+            )
+        except DataFetchError:
+            return None
+        data = payload.get("data") or {}
+        items = data.get("item") if isinstance(data, dict) else None
+        if not isinstance(items, list) or not items:
+            return None
+        rows: List[Dict[str, Any]] = []
+        for row in items[:size]:
+            if not isinstance(row, dict):
+                continue
+            code = str(row.get("ticker") or "").strip()
+            if not code:
+                thscode = str(row.get("thscode") or "").strip()
+                code = thscode.split(".", 1)[0]
+            rows.append(
+                {
+                    "code": code,
+                    "name": str(row.get("name") or "").strip(),
+                    "change_pct": self._finite_float(row.get("price_change_ratio_pct")),
+                    "price": self._finite_float(row.get("last_price")),
+                    "amount": None,
+                    "turnover_rate": None,
+                    "seal_amount": self._finite_float(row.get("seal_money")),
+                    "first_limit_time": str(row.get("limit_up_time") or "").strip(),
+                    "last_limit_time": "",
+                    "break_count": safe_int(row.get("open_times")),
+                    "limit_stat": str(row.get("continue_day_text") or "").strip(),
+                    "consecutive_boards": safe_int(row.get("continue_day_cnt")),
+                    "industry": "",
+                    "limit_up_reason": str(row.get("limit_up_reason") or "").strip(),
+                }
+            )
+        return rows or None
+
+    def get_dragon_tiger_list(
+        self,
+        date: Optional[str] = None,
+        board_type: str = "all",
+    ) -> Optional[Dict[str, Any]]:
+        """Fetch A-share dragon-tiger list (all / org / hot_money)."""
+        if board_type not in _VALID_DRAGON_TIGER_BOARDS or not self.is_available("special_data"):
+            return None
+        params: Dict[str, Any] = {"board_type": board_type}
+        if date:
+            raw = str(date).strip()
+            if re.fullmatch(r"\d{8}", raw):
+                raw = f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}"
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+                return None
+            params["date"] = raw
+        try:
+            payload = self._request(
+                _DRAGON_TIGER_LIST_PATH,
+                params,
+                capability="special_data",
+            )
+        except DataFetchError:
+            return None
+        data = payload.get("data")
+        return data if isinstance(data, dict) else None
+
+    def get_financial_indicators(
+        self,
+        stock_code: str,
+        report: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Fetch five-dimension financial indicators for one A-share report period."""
+        report_str = str(report or "").strip()
+        if not _REPORT_PERIOD_RE.match(report_str):
+            return None
+        try:
+            thscode, _code = self._thscode(stock_code)
+        except DataFetchError:
+            return None
+        if not self.is_available("financial_indicators"):
+            return None
+        try:
+            payload = self._request(
+                _FINANCIAL_INDICATORS_PATH,
+                {"thscode": thscode, "report": report_str},
+                capability="financial_indicators",
+            )
+        except DataFetchError:
+            return None
+        data = payload.get("data")
+        return data if isinstance(data, dict) else None
