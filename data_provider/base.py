@@ -4911,33 +4911,52 @@ class DataFetcherManager:
                 )
                 _consume_budget(ht_fin_ms)
                 if isinstance(ht_fin, dict) and ht_fin:
-                    for key, value in ht_fin.items():
-                        if key in ("report_date", "report_period"):
-                            continue
-                        if growth_payload.get(key) is None and value is not None:
-                            growth_payload[key] = value
-                    if not growth_payload.get("report_period") and ht_fin.get("report_period"):
-                        growth_payload["report_period"] = ht_fin["report_period"]
-                    if not growth_payload.get("report_date") and ht_fin.get("report_date"):
-                        growth_payload["report_date"] = ht_fin["report_date"]
-                    fr_payload = earnings_payload.get("financial_report")
-                    if isinstance(fr_payload, dict):
-                        fr_copy = dict(fr_payload)
-                        if not fr_copy.get("report_date") and ht_fin.get("report_date"):
-                            fr_copy["report_date"] = ht_fin["report_date"]
-                        if fr_copy.get("roe") is None and ht_fin.get("roe") is not None:
-                            fr_copy["roe"] = ht_fin["roe"]
-                        earnings_payload["financial_report"] = fr_copy
-                    elif ht_fin.get("roe") is not None or ht_fin.get("report_date"):
-                        earnings_payload["financial_report"] = {
-                            "report_date": ht_fin.get("report_date"),
-                            "roe": ht_fin.get("roe"),
-                        }
-                    bundle_chain.append(
-                        {"provider": "HiThinkFetcher", "result": "ok", "duration_ms": ht_fin_ms}
-                    )
-                    if bundle_status in ("failed", "not_supported"):
-                        bundle_status = "partial"
+                    existing_fr = earnings_payload.get("financial_report")
+                    existing_report_date = str(
+                        growth_payload.get("report_date")
+                        or (existing_fr.get("report_date") if isinstance(existing_fr, dict) else "")
+                        or ""
+                    ).strip()
+                    ht_report_date = str(ht_fin.get("report_date") or "").strip()
+                    merged_hithink = False
+                    if not existing_report_date or ht_report_date == existing_report_date:
+                        for key, value in ht_fin.items():
+                            if key in ("report_date", "report_period"):
+                                continue
+                            if growth_payload.get(key) is None and value is not None:
+                                growth_payload[key] = value
+                        if not growth_payload.get("report_period") and ht_fin.get("report_period"):
+                            growth_payload["report_period"] = ht_fin["report_period"]
+                        if not growth_payload.get("report_date") and ht_report_date:
+                            growth_payload["report_date"] = ht_report_date
+                        if isinstance(existing_fr, dict):
+                            fr_copy = dict(existing_fr)
+                            if not fr_copy.get("report_date") and ht_report_date:
+                                fr_copy["report_date"] = ht_report_date
+                            if fr_copy.get("roe") is None and ht_fin.get("roe") is not None:
+                                fr_copy["roe"] = ht_fin["roe"]
+                            earnings_payload["financial_report"] = fr_copy
+                        elif ht_fin.get("roe") is not None or ht_report_date:
+                            earnings_payload["financial_report"] = {
+                                "report_date": ht_report_date or None,
+                                "roe": ht_fin.get("roe"),
+                            }
+                        merged_hithink = True
+                    elif ht_report_date and ht_report_date > existing_report_date:
+                        # Prefer the strictly newer report period cleanly without mixing two quarters.
+                        growth_payload = {k: v for k, v in ht_fin.items() if v is not None}
+                        if not isinstance(existing_fr, dict):
+                            earnings_payload["financial_report"] = {
+                                "report_date": ht_report_date,
+                                "roe": ht_fin.get("roe"),
+                            }
+                        merged_hithink = True
+                    if merged_hithink:
+                        bundle_chain.append(
+                            {"provider": "HiThinkFetcher", "result": "ok", "duration_ms": ht_fin_ms}
+                        )
+                        if bundle_status in ("failed", "not_supported"):
+                            bundle_status = "partial"
                 elif ht_fin_err:
                     bundle_errors.append(f"HiThinkFetcher: {ht_fin_err}")
 

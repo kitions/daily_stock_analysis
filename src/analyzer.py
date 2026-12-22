@@ -5457,9 +5457,17 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         )
         if isinstance(growth_data, dict) and any(growth_data.get(k) is not None for k in growth_fields):
             def _fmt_pct(val: Any) -> str:
-                return f"{val:.2f}%" if isinstance(val, (int, float)) else "N/A"
+                return (
+                    f"{val:.2f}%"
+                    if not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val)
+                    else "N/A"
+                )
             def _fmt_num(val: Any) -> str:
-                return f"{val:.2f}" if isinstance(val, (int, float)) else "N/A"
+                return (
+                    f"{val:.2f}"
+                    if not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val)
+                    else "N/A"
+                )
             g_period = growth_data.get("report_date") or growth_data.get("report_period") or "N/A"
             if english:
                 prompt += f"""
@@ -5622,7 +5630,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         if isinstance(dragon_tiger_data, dict) and dragon_tiger_data.get("is_on_list"):
             dt_lang = report_language if english else None
             def _fmt_dt_amt(val: Any) -> str:
-                if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+                if val is None or isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
                     return "N/A"
                 sign = "-" if val < 0 else ""
                 formatted = self._format_amount(abs(val), dt_lang) if english else self._format_amount(abs(val))

@@ -1243,6 +1243,36 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
         self.assertEqual(ctx["earnings"]["data"]["financial_report"]["roe"], 3.89)
         self.assertNotIn("revenue", ctx["earnings"]["data"]["financial_report"])
 
+        # Do not mix Q2 AkShare ratios with Q3 HiThink ratios: prefer strictly newer Q3 cleanly.
+        manager._fundamental_cache = {}
+        manager._fundamental_adapter.get_fundamental_bundle.return_value = {
+            "status": "ok",
+            "growth": {"revenue_yoy": 10.0, "gross_margin": 20.0},
+            "earnings": {"financial_report": {"report_date": "2026-06-30", "revenue": 1234.0}},
+            "institution": {},
+            "source_chain": [],
+            "errors": [],
+        }
+        ctx_newer = manager.get_fundamental_context("000883", budget_seconds=10.0, realtime_quote=None)
+        self.assertEqual(ctx_newer["growth"]["data"]["report_date"], "2026-09-30")
+        self.assertEqual(ctx_newer["growth"]["data"]["revenue_yoy"], -2.68)
+        self.assertEqual(ctx_newer["earnings"]["data"]["financial_report"]["report_date"], "2026-06-30")
+        self.assertEqual(ctx_newer["earnings"]["data"]["financial_report"]["revenue"], 1234.0)
+
+        # Older HiThink report must not overwrite or mix into newer AkShare report.
+        manager._fundamental_cache = {}
+        manager._fundamental_adapter.get_fundamental_bundle.return_value = {
+            "status": "ok",
+            "growth": {"revenue_yoy": 5.0},
+            "earnings": {"financial_report": {"report_date": "2026-12-31", "revenue": 2000.0}},
+            "institution": {},
+            "source_chain": [],
+            "errors": [],
+        }
+        ctx_older = manager.get_fundamental_context("000883", budget_seconds=10.0, realtime_quote=None)
+        self.assertEqual(ctx_older["growth"]["data"]["revenue_yoy"], 5.0)
+        self.assertNotIn("debt_ratio", ctx_older["growth"]["data"])
+
     def test_market_flashes_and_prompt_blocks(self):
         fake_np = types.ModuleType("newspaper")
         fake_np.Article = MagicMock
@@ -1258,11 +1288,12 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
             "get_news_flash",
             return_value=[
                 {"title": "央行流动性投放", "summary": "逆回购摘要", "url": "https://flash/1", "published_date": "2026-12-22", "source": "同花顺快讯"},
+                {"title": "央行流动性投放(重复)", "summary": "dup", "url": "https://flash/1", "published_date": "2026-12-22", "source": "同花顺快讯"},
                 {"title": "重复新闻", "summary": "dup", "url": "https://web/1", "published_date": "2026-12-22", "source": "同花顺快讯"},
             ],
         ):
             flashes = service.get_market_flashes(limit=4)
-        self.assertEqual(len(flashes), 2)
+        self.assertEqual(len(flashes), 3)
         self.assertEqual(flashes[0].source, "同花顺快讯")
 
         web_resp = SearchResponse(
@@ -1279,6 +1310,7 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
         merged_cn = cn_ma.search_market_news()
         self.assertEqual(merged_cn[0].title, "央行流动性投放")
         self.assertEqual(merged_cn[1].title, "收盘综述")
+        self.assertEqual(sum(1 for item in merged_cn if item.url == "https://flash/1"), 1)
         self.assertTrue(all(item.title != "重复新闻" for item in merged_cn))
 
         fake_search.get_market_flashes.reset_mock()
@@ -1300,8 +1332,8 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
                         "revenue_yoy": -2.68,
                         "net_profit_yoy": -37.66,
                         "gross_margin": 25.87,
-                        "net_margin": 12.11,
-                        "debt_ratio": 54.46,
+                        "net_margin": float("nan"),
+                        "debt_ratio": True,
                         "net_profit_cash_content": 405.52,
                     },
                 },
@@ -1312,7 +1344,7 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
                         "latest_date": "2026-12-21",
                         "range_days": 3,
                         "net_value": -8164270.36,
-                        "org_net_value": 416220.94,
+                        "org_net_value": float("inf"),
                         "hot_money_net_value": 62108849.0,
                         "buy_value": 768702590.46,
                         "sell_value": 776866860.82,
@@ -1323,9 +1355,11 @@ class HiThinkDailySourceTestCase(unittest.TestCase):
         self.assertIn("成长与财务质量指标", prompt)
         self.assertIn("25.87%", prompt)
         self.assertIn("405.52%", prompt)
+        self.assertNotIn("nan%", prompt)
+        self.assertNotIn("1.00%", prompt)
         self.assertIn("龙虎榜动态", prompt)
         self.assertIn("-816.43 万元", prompt)
-        self.assertIn("41.62 万元", prompt)
+        self.assertNotIn("inf", prompt)
         self.assertIn("6210.88 万元", prompt)
 
     @staticmethod

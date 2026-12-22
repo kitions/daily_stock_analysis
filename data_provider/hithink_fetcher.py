@@ -1321,7 +1321,7 @@ class HiThinkFetcher(BaseFetcher):
                 continue
             row_thscode = str(row.get("thscode") or "").strip().upper()
             row_ticker = str(row.get("ticker") or "").strip()
-            if row_thscode == thscode or row_ticker == pure_code:
+            if row_thscode == thscode if row_thscode else row_ticker == pure_code:
                 matches.append(row)
         if not matches:
             return {

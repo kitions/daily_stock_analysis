@@ -168,14 +168,38 @@ class PaperTradingServiceTestCase(unittest.TestCase):
             price_provider=lambda s: 4.5,
         )
         dry = svc.run_daily(stock_codes=["000883"], as_of=date(2026, 12, 22), dry_run=True)
+        self.assertEqual(dry.account_id, 0)
         self.assertEqual(len(dry.planned), 1)
         self.assertEqual(len(dry.executed), 0)
-        events = self.portfolio.list_trade_events(account_id=dry.account_id)
-        self.assertEqual(events["total"], 0)
+        self.assertEqual(self.portfolio.list_accounts(include_inactive=True), [])
 
         wk = svc.run_daily(stock_codes=["000883"], as_of=date(2026, 12, 20))
         self.assertEqual(wk.skipped_reason, "weekend")
         self.assertEqual(wk.executed, [])
+
+        with patch("src.core.trading_calendar.is_market_open", return_value=False):
+            hol = svc.run_daily(stock_codes=["000883"], as_of=date(2026, 12, 22))
+        self.assertEqual(hol.skipped_reason, "market_closed")
+        self.assertEqual(hol.executed, [])
+
+    def test_non_finite_price_and_bounds_are_rejected(self):
+        signals = {
+            "000883": {
+                "action": "buy",
+                "score": 80,
+                "stop_loss": float("nan"),
+                "target_price": float("inf"),
+            }
+        }
+        svc = PaperTradingService(
+            config=PaperTradingConfig(initial_cash=100000.0),
+            portfolio_service=self.portfolio,
+            signal_service=_FakeSignalService(signals),
+            price_provider=lambda s: float("inf"),
+        )
+        res = svc.run_daily(stock_codes=["000883"], as_of=date(2026, 12, 22), dry_run=True)
+        self.assertEqual(res.planned, [])
+        self.assertEqual(res.skipped_symbols, [{"symbol": "000883", "reason": "no_price"}])
 
 
 if __name__ == "__main__":

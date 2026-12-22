@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timezone
@@ -131,7 +132,7 @@ def _parse_optional_float(value: Any) -> Optional[float]:
         parsed = float(value)
     except (TypeError, ValueError):
         return None
-    return parsed if parsed > 0 else None
+    return parsed if math.isfinite(parsed) and parsed > 0 else None
 
 
 def _parse_utc_to_shanghai_date(raw: Any) -> Optional[date]:
@@ -192,9 +193,8 @@ class PaperTradingService:
         self._price_provider = price_provider
         self._fetcher_manager: Optional[DataFetcherManager] = None
 
-    def ensure_account(self, as_of: Optional[date] = None) -> Dict[str, Any]:
-        """Return the active paper-trading account, creating and funding it once."""
-        event_date = as_of or _shanghai_today()
+    def _find_existing_account(self) -> Optional[Dict[str, Any]]:
+        """Read-only lookup for the active paper-trading account."""
         accounts = self.portfolio_service.list_accounts(include_inactive=False)
         existing = next(
             (
@@ -214,6 +214,12 @@ class PaperTradingService:
                 ),
                 None,
             )
+        return existing
+
+    def ensure_account(self, as_of: Optional[date] = None) -> Dict[str, Any]:
+        """Return the active paper-trading account, creating and funding it once."""
+        event_date = as_of or _shanghai_today()
+        existing = self._find_existing_account()
         if existing is None:
             existing = self.portfolio_service.create_account(
                 name=self.config.account_name,
@@ -444,6 +450,17 @@ class PaperTradingService:
             trade_uid=f"paper:{account_id}:{as_of.isoformat()}:{symbol}:buy:{reason_tag}",
         )
 
+    @staticmethod
+    def _is_cn_trading_day(target_date: date) -> bool:
+        if target_date.weekday() >= 5:
+            return False
+        try:
+            from src.core.trading_calendar import is_market_open
+
+            return bool(is_market_open("cn", target_date))
+        except Exception:
+            return True
+
     def run_daily(
         self,
         *,
@@ -454,9 +471,14 @@ class PaperTradingService:
     ) -> PaperTradingResult:
         """Evaluate active signals for CN watchlist/holdings and record simulated trades."""
         as_of_date = as_of or _shanghai_today()
-        account = self.ensure_account(as_of=as_of_date)
-        account_id = int(account["id"])
-        account_name = str(account.get("name") or self.config.account_name)
+        if dry_run:
+            account = self._find_existing_account()
+            account_id = int(account["id"]) if account is not None else 0
+            account_name = str((account or {}).get("name") or self.config.account_name)
+        else:
+            account = self.ensure_account(as_of=as_of_date)
+            account_id = int(account["id"])
+            account_name = str(account.get("name") or self.config.account_name)
         result = PaperTradingResult(
             account_id=account_id,
             account_name=account_name,
@@ -464,21 +486,28 @@ class PaperTradingService:
             dry_run=dry_run,
         )
 
-        if not allow_weekend and as_of_date.weekday() >= 5:
-            result.skipped_reason = "weekend"
+        if not allow_weekend and not self._is_cn_trading_day(as_of_date):
+            result.skipped_reason = "weekend" if as_of_date.weekday() >= 5 else "market_closed"
             return result
 
-        snapshot_before = self.portfolio_service.get_portfolio_snapshot(
-            account_id=account_id,
-            as_of=as_of_date,
-            include_realtime=True,
-            read_only=dry_run,
-        )
-        account_state = (snapshot_before.get("accounts") or [{}])[0]
-        available_cash = float(account_state.get("total_cash") or 0.0)
-        total_equity = float(account_state.get("total_equity") or available_cash)
+        if account is not None:
+            snapshot_before = self.portfolio_service.get_portfolio_snapshot(
+                account_id=account_id,
+                as_of=as_of_date,
+                include_realtime=True,
+                read_only=dry_run,
+            )
+            account_state = (snapshot_before.get("accounts") or [{}])[0]
+            available_cash = float(account_state.get("total_cash") or 0.0)
+            total_equity = float(account_state.get("total_equity") or available_cash)
+            raw_positions = account_state.get("positions") or []
+        else:
+            # Pure in-memory simulation for dry-run before the account exists in SQLite.
+            available_cash = float(self.config.initial_cash)
+            total_equity = available_cash
+            raw_positions = []
         positions_by_symbol: Dict[str, Dict[str, Any]] = {}
-        for pos in account_state.get("positions") or []:
+        for pos in raw_positions:
             if isinstance(pos, dict) and pos.get("symbol"):
                 norm = normalize_stock_code(str(pos["symbol"]))
                 if float(pos.get("quantity") or 0.0) > 0:
@@ -498,6 +527,14 @@ class PaperTradingService:
             seen.add(norm)
             universe.append(norm)
 
+        if self._price_provider is None and universe:
+            try:
+                if self._fetcher_manager is None:
+                    self._fetcher_manager = DataFetcherManager()
+                self._fetcher_manager.prefetch_realtime_quotes(universe)
+            except Exception as exc:
+                logger.debug("[PaperTrading] Realtime prefetch skipped: %s", exc)
+
         signals_by_symbol: Dict[str, Optional[Dict[str, Any]]] = {}
         prices_by_symbol: Dict[str, float] = {}
         for symbol in universe:
@@ -516,7 +553,16 @@ class PaperTradingService:
                 continue
             prices_by_symbol[symbol] = price
 
-        bought_today_map = self._load_bought_today_by_symbol(account_id, as_of_date)
+        # Backfill equity if a held position had no snapshot price yet but resolved one above.
+        for symbol, pos in positions_by_symbol.items():
+            if not pos.get("price_available") and symbol in prices_by_symbol:
+                total_equity += float(pos.get("quantity") or 0.0) * prices_by_symbol[symbol]
+
+        bought_today_map = (
+            self._load_bought_today_by_symbol(account_id, as_of_date)
+            if account is not None
+            else {}
+        )
         planned_sells: List[PlannedTrade] = []
         planned_buys: List[PlannedTrade] = []
 
@@ -620,16 +666,26 @@ class PaperTradingService:
                 logger.warning("[PaperTrading] Buy failed for %s: %s", buy_plan.symbol, exc)
                 result.skipped_symbols.append({"symbol": buy_plan.symbol, "reason": f"buy_error:{type(exc).__name__}"})
 
-        snapshot_after = self.portfolio_service.get_portfolio_snapshot(
-            account_id=account_id,
-            as_of=as_of_date,
-            include_realtime=True,
-            read_only=dry_run,
-        )
-        final_state = (snapshot_after.get("accounts") or [{}])[0]
-        result.total_cash = float(final_state.get("total_cash") or 0.0)
-        result.total_equity = float(final_state.get("total_equity") or 0.0)
-        result.position_count = len(final_state.get("positions") or [])
+        if account is not None:
+            snapshot_after = self.portfolio_service.get_portfolio_snapshot(
+                account_id=account_id,
+                as_of=as_of_date,
+                include_realtime=True,
+                read_only=dry_run,
+            )
+            final_state = (snapshot_after.get("accounts") or [{}])[0]
+            result.total_cash = float(final_state.get("total_cash") or 0.0)
+            result.total_equity = float(final_state.get("total_equity") or 0.0)
+            result.position_count = len(final_state.get("positions") or [])
+        else:
+            planned_buy_mv = sum(
+                float(t["ref_price"]) * int(t["quantity"])
+                for t in result.planned
+                if t["side"] == "buy"
+            )
+            result.total_cash = round(projected_cash, 2)
+            result.total_equity = round(projected_cash + planned_buy_mv, 2)
+            result.position_count = sum(1 for t in result.planned if t["side"] == "buy")
         logger.info(
             "[PaperTrading] account_id=%s as_of=%s dry_run=%s planned=%d executed=%d cash=%.2f equity=%.2f positions=%d",
             result.account_id,
@@ -677,7 +733,8 @@ def _main() -> int:
             include_realtime=False,
             read_only=False,
         )
-        print(json.dumps({"account": account, "equity": snap.get("total_equity"), "cash": snap.get("total_cash")}, ensure_ascii=False))
+        account_state = (snap.get("accounts") or [{}])[0]
+        print(json.dumps({"account": account, "equity": account_state.get("total_equity"), "cash": account_state.get("total_cash")}, ensure_ascii=False))
         return 0
     res = service.run_daily(
         as_of=target_date,

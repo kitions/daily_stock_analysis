@@ -1009,10 +1009,15 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                             (self._get_news_field(item, "url") or self._get_news_field(item, "title"))
                             for item in all_news
                         }
-                        unique_flashes = [
-                            item for item in flashes
-                            if (self._get_news_field(item, "url") or self._get_news_field(item, "title")) not in seen_keys
-                        ][:3]
+                        unique_flashes = []
+                        for item in flashes:
+                            key = self._get_news_field(item, "url") or self._get_news_field(item, "title")
+                            if key in seen_keys:
+                                continue
+                            seen_keys.add(key)
+                            unique_flashes.append(item)
+                            if len(unique_flashes) >= 3:
+                                break
                         # Interleave flashes and web results so prompt news[:6] preserves both sources.
                         interleaved = []
                         f_idx = 0
