@@ -20,6 +20,8 @@
 - `31bb0f2` P3：财务指标补齐 `get_fundamental_context`、龙虎榜 300s 缓存接 `get_dragon_tiger_context`、快讯（`tag_id=21103`）接 `MarketAnalyzer`、`analyzer.py` 增加财务质量与龙虎榜提示词区块。
 - `20bb364` 本地虚拟模拟盘 `PaperTradingService` 与 `scheduler.py` 定时任务后自动触发钩子。
 - `4e9a6aa` Code Review 修复：只读 `dry_run`、拦截 `nan`/`inf`、对齐财报报告期、接入 A 股休市日历、快讯自去重、单账户统计输出、持仓缺价补算与批量预取、龙虎榜 `thscode` 严格匹配。
+- `29be811` 添加本脱敏部署维护说明。
+- `d622377` 移植 `simonlin1212/a-stock-data`（Apache-2.0）：新增 `data_provider/a_stock_extras.py`，扩展 `TencentFetcher` 提供资金流/板块/所属板块备胎与本地 CYQ 筹码分布（默认 `LOCAL_CYQ_PREFERRED=true`），接入限售解禁/股东户数/融资融券/同花顺一致预期 EPS 至 `get_fundamental_context` 与 `analyzer.py`。
 
 ## 2. 为什么采用 Overlay 镜像而非合入 `main`
 
@@ -27,21 +29,23 @@
 - 从官方正式版 tag（例如 `v3.37.0`）仅提取本分支的补丁文件覆盖镜像，可避免把上游 `main` 尚未发版的其他变动混入线上环境。
 - 若后续启用 GitHub Actions，建议直接从本分支（或专用发布分支）构建镜像推送 GHCR，仍无需修改 `main`。
 
-### 覆盖文件清单（共 14 个，Dockerfile 均使用 `COPY --chown=dsa:dsa`）
+### 覆盖文件清单（共 16 个，Dockerfile 均使用 `COPY --chown=dsa:dsa`）
 1. `data_provider/__init__.py`
-2. `data_provider/base.py`
-3. `data_provider/hithink_fetcher.py`
-4. `data_provider/realtime_types.py`
-5. `src/config.py`
-6. `src/scheduler.py`
-7. `src/core/config_registry.py`
-8. `src/core/market_review_runtime.py`
-9. `src/core/pipeline.py`
-10. `src/search_service.py`
-11. `src/market_analyzer.py`
-12. `src/analyzer.py`
-13. `src/services/data_capability_service.py`
-14. `src/services/paper_trading_service.py`
+2. `data_provider/a_stock_extras.py`
+3. `data_provider/base.py`
+4. `data_provider/hithink_fetcher.py`
+5. `data_provider/realtime_types.py`
+6. `data_provider/tencent_fetcher.py`
+7. `src/config.py`
+8. `src/scheduler.py`
+9. `src/core/config_registry.py`
+10. `src/core/market_review_runtime.py`
+11. `src/core/pipeline.py`
+12. `src/search_service.py`
+13. `src/market_analyzer.py`
+14. `src/analyzer.py`
+15. `src/services/data_capability_service.py`
+16. `src/services/paper_trading_service.py`
 
 ## 3. 配置优先级与关键开关
 
@@ -73,9 +77,11 @@ BASE_TAG=<当前正式版 tag，如 v3.37.0>
 OUT=/tmp/hithink-overlay-build
 FILES=(
   data_provider/__init__.py
+  data_provider/a_stock_extras.py
   data_provider/base.py
   data_provider/hithink_fetcher.py
   data_provider/realtime_types.py
+  data_provider/tencent_fetcher.py
   src/config.py
   src/scheduler.py
   src/core/config_registry.py
