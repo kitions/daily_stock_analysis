@@ -53,6 +53,7 @@ class TencentFetcher(BaseFetcher):
     # fallback chain and try Tencent before AkShare/PyTDX/Baostock/YFinance.
     priority = 5
     allow_empty_daily_data = True
+    capital_flow_markets = {"cn"}
 
     _KLINE_ENDPOINT = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
     _QUOTE_ENDPOINT = "https://qt.gtimg.cn/q"
@@ -113,6 +114,41 @@ class TencentFetcher(BaseFetcher):
             )
             return _empty_daily_frame()
         return df
+
+    def get_capital_flow(self, stock_code: str) -> Optional[dict[str, Any]]:
+        """Backup CN stock/ETF capital flow via Tencent when Eastmoney fails."""
+        from .a_stock_extras import fetch_tencent_capital_flow
+
+        return fetch_tencent_capital_flow(stock_code, days=15)
+
+    def get_sector_rankings(self, n: int = 5) -> Optional[tuple[list[dict[str, Any]], list[dict[str, Any]]]]:
+        """Backup CN SW-industry rankings via Tencent."""
+        from .a_stock_extras import fetch_tencent_board_rankings
+
+        return fetch_tencent_board_rankings(kind="industry", n=n)
+
+    def get_concept_rankings(
+        self,
+        n: int = 5,
+        *,
+        specific_themes: bool = False,
+    ) -> Optional[tuple[list[dict[str, Any]], list[dict[str, Any]]]]:
+        """Backup CN concept rankings via Tencent."""
+        from .a_stock_extras import fetch_tencent_board_rankings
+
+        return fetch_tencent_board_rankings(kind="concept", n=n, specific_themes=specific_themes)
+
+    def get_belong_board(self, stock_code: str) -> Optional[list[dict[str, Any]]]:
+        """Backup CN belong boards via Tencent."""
+        from .a_stock_extras import fetch_tencent_belong_boards
+
+        return fetch_tencent_belong_boards(stock_code)
+
+    def get_chip_distribution(self, stock_code: str) -> Optional[Any]:
+        """Local CYQ chip distribution computed from Tencent qfq bars + turnover."""
+        from .a_stock_extras import fetch_local_cyq_distribution
+
+        return fetch_local_cyq_distribution(stock_code, days=150)
 
     def _normalize_data(self, df: pd.DataFrame, stock_code: str) -> pd.DataFrame:
         normalized = df.copy()

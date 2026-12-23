@@ -5663,6 +5663,101 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
 | 买入 / 卖出总额 | {_fmt_dt_amt(dragon_tiger_data.get('buy_value'))} / {_fmt_dt_amt(dragon_tiger_data.get('sell_value'))} |
 """
 
+        # 添加 A 股筹码排雷与一致预期（限售解禁 / 股东户数 / 融资融券 / 同花顺一致预期 EPS）
+        extras_data = (
+            fundamental_context.get("extras", {})
+            if isinstance(fundamental_context, dict)
+            else {}
+        )
+        if isinstance(extras_data, dict) and extras_data:
+            def _is_fin_num(val: Any) -> bool:
+                return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val)
+
+            def _fmt_signed_amt(val: Any) -> str:
+                if not _is_fin_num(val):
+                    return "N/A"
+                sign = "-" if val < 0 else ""
+                lang = report_language if english else None
+                return f"{sign}{self._format_amount(abs(val), lang) if english else self._format_amount(abs(val))}"
+
+            extra_lines: List[str] = []
+            lockup = extras_data.get("lockup_expiry")
+            if isinstance(lockup, dict):
+                up_items = lockup.get("upcoming") if isinstance(lockup.get("upcoming"), list) else []
+                win_days = lockup.get("window_days") or 90
+                if up_items:
+                    first = up_items[0] if isinstance(up_items[0], dict) else {}
+                    ratio_txt = f"{first['ratio_pct']:.2f}%" if _is_fin_num(first.get("ratio_pct")) else "N/A"
+                    shares_txt = f"{first['able_shares_wan']:.2f}万股" if _is_fin_num(first.get("able_shares_wan")) else "N/A"
+                    if english:
+                        extra_lines.append(
+                            f"| Lockup Expiry ({win_days}d) | {len(up_items)} batch(es); next {first.get('date', 'N/A')} ({ratio_txt} of total shares) | Monitor supply overhang |"
+                        )
+                    else:
+                        extra_lines.append(
+                            f"| 未来{win_days}天限售解禁 | {len(up_items)}批，最近 {first.get('date', 'N/A')}（{first.get('type') or '限售股'}，可流通{shares_txt}，占比{ratio_txt}） | 关注解禁抛压 |"
+                        )
+                else:
+                    if english:
+                        extra_lines.append(f"| Lockup Expiry ({win_days}d) | None scheduled | |")
+                    else:
+                        extra_lines.append(f"| 未来{win_days}天限售解禁 | 无待解禁记录 | |")
+
+            holders = extras_data.get("holder_num")
+            if isinstance(holders, dict) and _is_fin_num(holders.get("holder_num")):
+                chg_ratio = f"{holders['change_ratio_pct']:+.2f}%" if _is_fin_num(holders.get("change_ratio_pct")) else "N/A"
+                avg_sh = f"{holders['avg_free_shares']:.0f}" if _is_fin_num(holders.get("avg_free_shares")) else "N/A"
+                if english:
+                    extra_lines.append(
+                        f"| Shareholder Count ({holders.get('date', 'N/A')}) | {int(holders['holder_num']):,} ({chg_ratio} QoQ, avg {avg_sh} shares) | Falling count implies concentration |"
+                    )
+                else:
+                    extra_lines.append(
+                        f"| 股东户数（{holders.get('date', 'N/A')}） | {int(holders['holder_num']):,} 户（环比 {chg_ratio}，户均 {avg_sh} 股） | 户数持续下降偏筹码集中 |"
+                    )
+
+            margin = extras_data.get("margin_trading")
+            if isinstance(margin, dict) and _is_fin_num(margin.get("margin_balance")):
+                delta_txt = _fmt_signed_amt(margin.get("margin_balance_delta"))
+                short_txt = _fmt_signed_amt(margin.get("short_balance"))
+                if english:
+                    extra_lines.append(
+                        f"| Margin Trading ({margin.get('date', 'N/A')}) | Margin {_fmt_signed_amt(margin.get('margin_balance'))} (Δ {delta_txt}), Short {short_txt} | Leverage sentiment |"
+                    )
+                else:
+                    extra_lines.append(
+                        f"| 融资融券（{margin.get('date', 'N/A')}） | 融资余额 {_fmt_signed_amt(margin.get('margin_balance'))}（较前日 {delta_txt}），融券余额 {short_txt} | 杠杆资金情绪参考 |"
+                    )
+
+            eps = extras_data.get("eps_forecast")
+            if isinstance(eps, dict) and isinstance(eps.get("forecasts"), list) and eps["forecasts"]:
+                parts: List[str] = []
+                low_coverage = False
+                for fc in eps["forecasts"][:3]:
+                    if not isinstance(fc, dict) or not _is_fin_num(fc.get("mean_eps")):
+                        continue
+                    orgs = fc.get("org_count")
+                    org_num = int(orgs) if _is_fin_num(orgs) else None
+                    if org_num is not None and org_num < 3:
+                        low_coverage = True
+                    org_txt = f"{org_num}家" if (not english and org_num is not None) else (f"{org_num} inst" if org_num is not None else "N/A")
+                    parts.append(f"{fc.get('year', '')}: {fc['mean_eps']:.2f}({org_txt})")
+                if parts:
+                    note = (
+                        ("Thin coverage (<3 inst), treat cautiously" if low_coverage else "THS consensus")
+                        if english
+                        else ("机构覆盖<3家，仅供参考" if low_coverage else "同花顺一致预期（元/股）")
+                    )
+                    label = "Consensus EPS" if english else "机构一致预期 EPS"
+                    extra_lines.append(f"| {label} | {' / '.join(parts)} | {note} |")
+
+            if extra_lines:
+                if english:
+                    prompt += "\n### Positioning, Unlock Risk & Consensus EPS\n| Indicator | Value | Note |\n|------|------|------|\n"
+                else:
+                    prompt += "\n### 筹码排雷与一致预期\n| 指标 | 数值 | 说明 |\n|------|------|------|\n"
+                prompt += "\n".join(extra_lines) + "\n"
+
         # 添加筹码分布数据
         if 'chip' in context and english:
             chip = context['chip']

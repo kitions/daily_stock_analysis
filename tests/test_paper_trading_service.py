@@ -9,6 +9,7 @@ import unittest
 from datetime import date
 from unittest.mock import patch
 
+from src.config import Config
 from src.services.paper_trading_service import PaperTradingConfig, PaperTradingService
 from src.services.portfolio_service import PortfolioService
 from src.storage import DatabaseManager
@@ -29,12 +30,14 @@ class PaperTradingServiceTestCase(unittest.TestCase):
         self._db_path = os.path.join(self._tmp.name, "test.db")
         self._prev_db_path = os.environ.get("DATABASE_PATH")
         os.environ["DATABASE_PATH"] = self._db_path
+        Config.reset_instance()
         DatabaseManager.reset_instance()
         self.db = DatabaseManager.get_instance()
         self.portfolio = PortfolioService()
 
     def tearDown(self):
         DatabaseManager.reset_instance()
+        Config.reset_instance()
         if self._prev_db_path is None:
             os.environ.pop("DATABASE_PATH", None)
         else:

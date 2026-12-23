@@ -631,6 +631,8 @@ class TestFundamentalContext(unittest.TestCase):
 
     def test_capital_flow_not_supported_status(self) -> None:
         manager = DataFetcherManager(fetchers=[])
+        manager._fetchers = []
+        manager._fetchers_by_name = {}
         cfg = SimpleNamespace(
             enable_fundamental_pipeline=True,
             fundamental_cache_ttl_seconds=120,

@@ -3371,6 +3371,17 @@ class DataFetcherManager:
 
             candidate_fetchers.append((fetcher, fetcher_name, source_key))
 
+        # Prefer fast local CYQ (Tencent qfq OHLC + turnover) before slower/rate-limited sources.
+        import os
+
+        if os.getenv("LOCAL_CYQ_PREFERRED", "true").strip().lower() == "true":
+            tencent_idx = next(
+                (idx for idx, (_, name, _) in enumerate(candidate_fetchers) if name == "TencentFetcher"),
+                None,
+            )
+            if tencent_idx is not None and tencent_idx > 0:
+                candidate_fetchers.insert(0, candidate_fetchers.pop(tencent_idx))
+
         for index, (fetcher, fetcher_name, source_key) in enumerate(candidate_fetchers):
             fallback_to = (
                 candidate_fetchers[index + 1][1]
@@ -5067,6 +5078,22 @@ class DataFetcherManager:
                 budget_seconds=min(fetch_timeout, remaining_seconds),
             )
 
+            # Optional zero-auth A-share risk & consensus enrichments (fail-open, strictly additive).
+            # Gate on TencentFetcher presence so offline stub managers never issue live HTTP calls.
+            extras_budget = min(fetch_timeout, remaining_seconds, 12.0)
+            if extras_budget > 0 and self._get_fetcher_by_name("TencentFetcher") is not None:
+                extras_payload, extras_err, extras_ms = self._run_with_timeout(
+                    lambda: self._fetch_cn_fundamental_extras(stock_code, reference_date=market_today),
+                    extras_budget,
+                    "cn_fundamental_extras",
+                    quarantine_key=("a_stock_extras", "extras"),
+                )
+                _consume_budget(extras_ms)
+                if isinstance(extras_payload, dict) and extras_payload:
+                    result_ctx["extras"] = extras_payload
+                elif extras_err:
+                    result_ctx["errors"].append(f"cn_fundamental_extras: {extras_err}")
+
         block_statuses = {
             "valuation": result_ctx["valuation"].get("status", "not_supported"),
             "growth": result_ctx["growth"].get("status", "not_supported"),
@@ -5110,6 +5137,35 @@ class DataFetcherManager:
                 }
             self._prune_fundamental_cache(cache_ttl, cache_max_entries)
         return result_ctx
+
+    @staticmethod
+    def _fetch_cn_fundamental_extras(
+        stock_code: str,
+        *,
+        reference_date: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Collect fail-open lockup, shareholder count, margin, and consensus EPS enrichments."""
+        from .a_stock_extras import (
+            fetch_holder_num_change,
+            fetch_lockup_expiry,
+            fetch_margin_trading,
+            fetch_ths_eps_forecast,
+        )
+
+        extras: Dict[str, Any] = {}
+        for key, fn in (
+            ("lockup_expiry", lambda: fetch_lockup_expiry(stock_code, reference_date=reference_date, forward_days=90)),
+            ("holder_num", lambda: fetch_holder_num_change(stock_code)),
+            ("margin_trading", lambda: fetch_margin_trading(stock_code)),
+            ("eps_forecast", lambda: fetch_ths_eps_forecast(stock_code)),
+        ):
+            try:
+                value = fn()
+                if value:
+                    extras[key] = value
+            except Exception as exc:
+                logger.debug("[fundamental extras] %s %s skipped: %s", stock_code, key, exc)
+        return extras
 
     def _supplement_capital_flow_from_fetchers(
         self,
